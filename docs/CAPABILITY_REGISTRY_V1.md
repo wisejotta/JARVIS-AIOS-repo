@@ -1,0 +1,119 @@
+# Capability Registry — v1 (in progress, not yet wired into dispatch)
+
+**Status:** first layer implemented and verified standalone. **Not yet
+called by the Commander or LLMAgentRuntime** — see "What this is NOT yet"
+below before assuming a task's tools get chosen this way today.
+**Verification:** `scripts/verify-capabilities.ts` — 17/17 checks passing
+against the real `InMemoryToolRegistry` (with the actual default demo tool
+set registered) and the real, frozen MCP foundation (`mcp-foundation-v1`).
+
+## Why this layer exists
+
+Today the dispatch shape is: pick an agent -> agent's allowed tools decide
+what it can do. The Capability Registry sits in front of that as a
+planning/selection layer: decompose what a request actually needs done
+into discrete capabilities, find every provider (native tool, MCP tool,
+specialist agent, or — not implemented yet — workflow) that could satisfy
+each one, and surface exactly what's missing when nothing can. It does not
+replace or bypass the existing runtime; a `CapabilityAssignment` is only
+ever a pointer (`providerType` + `providerRef` — a `ToolDefinition.slug` or
+an `AgentDefinition.slug`). The actual call still goes through
+`InMemoryToolRegistry -> ApprovalEngine -> BudgetTracker -> LoopDetector ->
+execute -> audit` exactly as it does today (`verify-capabilities.ts` check
+6 confirms an assignment carries no embedded approval/budget/cache
+decision of its own).
+
+## Where it lives
+
+- `lib/capabilities/types.ts` — `CapabilityDefinition`,
+  `CapabilityProviderMapping`, `AgentCapability`, `CapabilityGap`,
+  `CapabilityMatch`, `CapabilityPlan`, and the `CapabilityLevel` (L0-L4)
+  scale with `meetsCapabilityLevel()`.
+- `lib/capabilities/registry.ts` — `CapabilityRegistry`: pure bookkeeping
+  (definitions, provider mappings, agent proficiencies). No execution
+  logic, same separation `InMemoryToolRegistry` keeps from
+  approval/budget.
+- `lib/capabilities/matcher.ts` — `CapabilityMatcher`: the only piece that
+  cross-references the registry against the **live**
+  `InMemoryToolRegistry`. Read-only. A `native_tool`/`mcp` candidate is
+  available iff the tool is registered AND has at least one allowed agent
+  (so a fail-closed MCP tool — empty `allowedAgents`, see
+  `docs/MCP_FOUNDATION_V1.md` §10 — is listed as a candidate but correctly
+  reported unavailable). A `specialist` candidate is available iff the
+  named agent has a declared `AgentCapability` at or above the
+  definition's `minimumLevel`.
+- `lib/capabilities/gap-detector.ts` — `CapabilityGapDetector`: turns each
+  required capability into an assignment (first available candidate) or a
+  typed `CapabilityGap` (`no_provider` / `missing_authority` /
+  `no_specialist` / `missing_workflow` / ... — the other reasons in
+  `CapabilityGapReason` are reserved for the not-yet-built Context Engine
+  and verification layer).
+- `lib/capabilities/seed.ts` — the actual v1 taxonomy: **10 capabilities**,
+  deliberately small and mapped only to tools/agents that already exist
+  (`DEMO_TOOLS`, `WORKSPACE_TOOLS`, the agent roster in
+  `lib/agents/demo-agents.ts`) — nothing aspirational. One deliberate
+  exception: `engineering.deploy` also carries an unregistered
+  `mcp.vercel.deploy` mapping, kept specifically to demonstrate a
+  mapped-but-unavailable MCP candidate sitting alongside an available
+  native one.
+
+## What `verify-capabilities.ts` actually proves
+
+Not just "the types compile" — it exercises this against the real
+runtime:
+
+- Definitions seed and are queryable by domain.
+- A capability with several equally-valid native tools
+  (`engineering.workspace.read` → 7 workspace tools) returns every one as
+  a candidate, all available.
+- An agent qualifies as a **specialist provider** by declared proficiency
+  (`engineering` at `L3` for `engineering.deploy`, whose `minimumLevel` is
+  `L3`) — agents genuinely participate as capability providers, not just
+  tools.
+- **The MCP-as-provider claim, proven against real code, not asserted:**
+  it connects the actual frozen MCP foundation (`McpGateway` +
+  `TestMcpClient`), registers a brand-new capability mapped directly onto
+  the live `mcp.test.echo` slug, and confirms the matcher resolves it
+  exactly like a native tool — no special-casing anywhere in
+  `matcher.ts` beyond the `providerType` branch. It also maps a capability
+  onto the deliberately-unconfigured `mcp.test.get_status` (fail-closed
+  default) and confirms the capability layer reports that unavailable too,
+  rather than silently trusting it.
+- The gap detector, given 6 required capabilities (2 real + 1 unknown + 3
+  purpose-built to exercise one gap reason each), assigns the 2 covered
+  ones to their actually-available provider and correctly classifies all 4
+  gaps by reason.
+
+## What this is NOT yet
+
+- **Not wired into the Commander or `LLMAgentRuntime`.** Nothing in
+  `lib/orchestration/commander.ts` calls this layer yet — task -> agent ->
+  tool dispatch happens exactly as it did before this pass. Wiring it in
+  (Task Classifier -> required capabilities -> this layer -> hand the
+  resulting plan to the Commander) is the next real step, not done here,
+  since it changes the actual dispatch path rather than adding a new
+  standalone one — worth its own deliberate pass rather than folding into
+  this one.
+- **No ranking.** The gap detector picks the *first* available candidate,
+  not the best one. Multiple available candidates (e.g. three specialists
+  all qualified) aren't compared against each other yet.
+- **No workflow engine.** `providerType: 'workflow'` is modeled in the
+  type system so `CapabilityGapReason` can name `missing_workflow`
+  meaningfully, but no workflow can ever actually be assigned yet.
+- **`requiredContext` / `verification` / `prerequisites` are informational
+  only.** Nothing enforces them yet — that's the Context Engine and a
+  verification layer, both still unbuilt (see the JARVIS AIOS roadmap in
+  the jarvis-core project memory).
+- **Only 10 capabilities.** Deliberately small per the original proposal
+  ("we don't need hundreds of capabilities immediately... prove the
+  architecture, then expand organically").
+
+## How to verify this yourself
+
+```
+npm install
+npm run typecheck
+npm run verify:capabilities
+```
+
+Expected: 17 passed, 0 failed.
