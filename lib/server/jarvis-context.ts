@@ -1,0 +1,148 @@
+// ============================================================================
+// JARVIS Server Context
+// ============================================================================
+// API routes call getJarvisContext(orgId) instead of constructing the
+// Commander/registry/approval engine/Controller/super-admin gateway
+// themselves. In demo mode the stores are in-memory, so this module caches
+// one context per organization for the life of the server process — without
+// the cache, every request would get fresh empty stores and "pending
+// approvals"/"open escalations" would always read back empty.
+// ============================================================================
+
+import type { AgentDefinition, AgentRuntime, AutonomyLevel, UUID } from '../types';
+import { buildRuntimeGraph, type RuntimeGraph } from '../config/runtime-mode';
+import { buildAgentDefinitions, buildAgentRuntimes, type AgentToolPlans } from '../agents/demo-agents';
+import { AGENT_CAPABILITY_PROFILES } from '../agents/capability-profiles';
+import { Commander } from '../orchestration/commander';
+import { RuleBasedController } from '../controller/ai-controller';
+import { InMemoryEscalationStore } from '../controller/escalation-store';
+import { InMemoryCollaborationBus } from '../collaboration/bus';
+import {
+  DefaultSuperAdminGateway,
+  InMemorySuperAdminActionStore,
+  InMemoryOrgControlSurface,
+} from '../admin/super-admin';
+
+export interface JarvisContext {
+  organizationId: UUID;
+  runtime: RuntimeGraph;
+  /** The org-wide autonomy dial (spec §6) — needed alongside a tool's risk
+   * and the calling agent's ApprovalPolicy to compute whether a given call
+   * actually requires approval; see ApprovalEngine.requiresApproval. Not
+   * derivable from `runtime` alone, so exposed here explicitly. */
+  orgAutonomy: AutonomyLevel;
+  agents: Map<string, AgentDefinition>;
+  agentRuntimes: Map<string, AgentRuntime>;
+  commander: Commander;
+  controller: RuleBasedController;
+  escalations: InMemoryEscalationStore;
+  collaboration: InMemoryCollaborationBus;
+  controlSurface: InMemoryOrgControlSurface;
+  superAdmin: DefaultSuperAdminGateway;
+}
+
+const contextCache = new Map<UUID, JarvisContext>();
+
+// Deterministic demo tool plans so agent runs are reproducible in dev/demo.
+// A real runtime replaces this entirely with model-driven tool selection.
+const DEFAULT_DEMO_TOOL_PLANS: AgentToolPlans = {
+  research: [{ slug: 'searchWeb', input: { query: 'prospective clients' } }],
+  business: [{ slug: 'createLead', input: { companyName: 'New Prospect' } }],
+  communications: [{ slug: 'sendEmail', input: { to: 'prospect@example.com', subject: 'Intro' } }],
+};
+
+const DEFAULT_ORG_AUTONOMY: AutonomyLevel = 'supervised';
+
+/** Who counts as super admin. Single-operator setup: a comma-separated env
+ * var allowlist of profile ids. Swap for a Postgres-backed check
+ * (profiles.is_super_admin) in real mode without touching callers. */
+function buildIsSuperAdmin() {
+  const allowlist = (process.env.SUPER_ADMIN_USER_IDS ?? '')
+    .split(',')
+    .map((s: string) => s.trim())
+    .filter(Boolean);
+  return async (userId: UUID) => allowlist.includes(userId);
+}
+
+export function getJarvisContext(organizationId: UUID): JarvisContext {
+  const cached = contextCache.get(organizationId);
+  if (cached) return cached;
+
+  const runtime = buildRuntimeGraph({ organizationId });
+  const agents = buildAgentDefinitions(organizationId);
+  const agentRuntimes = buildAgentRuntimes({
+    agents,
+    registry: runtime.toolRegistry,
+    approvalEngine: runtime.approvalEngine,
+    audit: runtime.audit,
+    orgAutonomy: DEFAULT_ORG_AUTONOMY,
+    toolPlans: DEFAULT_DEMO_TOOL_PLANS,
+  });
+
+  const capabilities = new Map(Object.entries(AGENT_CAPABILITY_PROFILES));
+  const escalations = new InMemoryEscalationStore();
+  const collaboration = new InMemoryCollaborationBus();
+  const controlSurface = new InMemoryOrgControlSurface();
+
+  const controller = new RuleBasedController({
+    capabilities,
+    escalations,
+    audit: runtime.audit,
+    organizationId,
+  });
+
+  const superAdmin = new DefaultSuperAdminGateway({
+    isSuperAdmin: buildIsSuperAdmin(),
+    approvalEngine: runtime.approvalEngine,
+    escalations,
+    controlSurface,
+    actionStore: new InMemorySuperAdminActionStore(),
+    audit: runtime.audit,
+  });
+
+  const commander = new Commander({
+    organizationId,
+    orgAutonomy: DEFAULT_ORG_AUTONOMY,
+    agents,
+    runtimes: agentRuntimes,
+    taskStore: runtime.taskStore,
+    audit: runtime.audit,
+    controller,
+    capabilities,
+    collaborationBus: collaboration,
+    controlSurface,
+    registry: runtime.toolRegistry,
+    approvalEngine: runtime.approvalEngine,
+  });
+
+  const context: JarvisContext = {
+    organizationId,
+    runtime,
+    orgAutonomy: DEFAULT_ORG_AUTONOMY,
+    agents,
+    agentRuntimes,
+    commander,
+    controller,
+    escalations,
+    collaboration,
+    controlSurface,
+    superAdmin,
+  };
+  contextCache.set(organizationId, context);
+  return context;
+}
+
+/** Resolve the org id for a request. Demo mode has one implicit org; real
+ * mode should replace this with the org derived from the authenticated
+ * user's session (see profiles.organization_id in schema.sql). */
+export function resolveOrganizationId(request: Request): UUID {
+  const header = request.headers.get('x-organization-id');
+  return header ?? process.env.DEMO_ORGANIZATION_ID ?? 'org-demo';
+}
+
+/** Resolve the acting user id for a request — used to check super admin
+ * status. Demo mode reads a header; real mode should derive this from the
+ * authenticated session instead of trusting client input. */
+export function resolveUserId(request: Request): UUID | undefined {
+  return request.headers.get('x-user-id') ?? undefined;
+}

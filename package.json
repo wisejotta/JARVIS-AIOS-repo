@@ -1,0 +1,20 @@
+{
+  "name": "jarvis-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "JARVIS orchestration core: types, tool registry, mock agent runtime, Commander, approval engine, audit logger, and a runnable demo workflow.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "demo": "ts-node lib/orchestration/demo-workflow.ts",
+    "verify:mcp": "ts-node scripts/verify-mcp.ts"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.0",
+    "next": "^14.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "ts-node": "^10.9.0",
+    "typescript": "^5.4.0"
+  }
+}
