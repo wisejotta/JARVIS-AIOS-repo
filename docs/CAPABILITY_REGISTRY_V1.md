@@ -84,16 +84,58 @@ runtime:
   ones to their actually-available provider and correctly classifies all 4
   gaps by reason.
 
-## What this is NOT yet
+## Commander integration (added after this doc's first version)
 
-- **Not wired into the Commander or `LLMAgentRuntime`.** Nothing in
-  `lib/orchestration/commander.ts` calls this layer yet — task -> agent ->
-  tool dispatch happens exactly as it did before this pass. Wiring it in
-  (Task Classifier -> required capabilities -> this layer -> hand the
-  resulting plan to the Commander) is the next real step, not done here,
-  since it changes the actual dispatch path rather than adding a new
-  standalone one — worth its own deliberate pass rather than folding into
-  this one.
+`lib/orchestration/commander.ts#Commander.runObjective` now runs a
+capability pre-flight — **opt-in and purely additive**:
+
+- Only activates when `Objective.requiredCapabilities` (a new optional
+  `string[]` field) is set AND both `CommanderDeps.capabilityRegistry` and
+  `CommanderDeps.registry` (the tool registry) are supplied. Without
+  either, behavior is byte-for-byte what it was before this existed — no
+  new audit events, no `capabilityPlan` in the planner's context.
+- When active: builds a `CapabilityMatcher` + `CapabilityGapDetector` over
+  the real, live tool registry, logs a `capability_plan_created` audit
+  event (assignments/gaps), and passes the result to the planner via a new
+  `AgentContext.capabilityPlan` field — informational, the planner isn't
+  forced to use it.
+- **Hard-blocks only the unambiguous case**: every declared required
+  capability gaps (zero assignments). Same conservative philosophy as
+  `tryFastPath` only ever firing on an unambiguous deterministic match —
+  a *partial* gap is surfaced as context, not treated as a reason to
+  refuse the whole objective, since the v1 taxonomy is deliberately small
+  and a planner/agent may have a path the taxonomy doesn't know about.
+  A hard block happens **before** `plannerRuntime.plan()` is even called,
+  so a genuinely uncoverable objective doesn't waste a planning call.
+- Deciding *what* an objective's `requiredCapabilities` are is still the
+  caller's job — nothing here infers them from `rawCommand`. See "What
+  this is still NOT" below.
+
+Verified end to end (real `Commander`, real `CapabilityRegistry`/
+`Matcher`/`GapDetector`, the real default tool graph; only the
+`commander` planner agent's `AgentRuntime` is a recording stub, so the
+exact `PlanningInput.context` it receives can be inspected) by
+`scripts/verify-commander-capabilities.ts` — **16/16 passing**, covering:
+no-op when `requiredCapabilities` is absent, full coverage (context
+carries the real assignment, planner still runs), partial coverage
+(not blocked, gaps surfaced alongside the assignment), total gap (hard
+block, planner never called), and capabilityRegistry supplied without the
+tool registry (silently skips pre-flight rather than partially running).
+
+```
+npm run verify:commander-capabilities
+```
+
+Expected: 16 passed, 0 failed.
+
+## What this is still NOT
+
+- **No automatic decomposition of free text into required capabilities.**
+  `Objective.requiredCapabilities` must be supplied by the caller (a UI
+  checklist, an upstream system) — `classifyTask` (regex-based complexity/
+  budget classification) is a different, already-existing mechanism and
+  was deliberately left untouched; teaching it (or a new LLM-backed step)
+  to emit capability ids is real, separate, harder work, not done here.
 - **No ranking.** The gap detector picks the *first* available candidate,
   not the best one. Multiple available candidates (e.g. three specialists
   all qualified) aren't compared against each other yet.
@@ -114,6 +156,8 @@ runtime:
 npm install
 npm run typecheck
 npm run verify:capabilities
+npm run verify:commander-capabilities
 ```
 
-Expected: 17 passed, 0 failed.
+Expected: 17 passed, 0 failed (capabilities), then 16 passed, 0 failed
+(commander integration).

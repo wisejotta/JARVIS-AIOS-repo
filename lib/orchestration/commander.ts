@@ -10,6 +10,7 @@
 // ============================================================================
 
 import type {
+  AgentContext,
   AgentDefinition,
   AgentCapabilityProfile,
   AgentRuntime,
@@ -28,6 +29,9 @@ import type { InMemoryToolRegistry } from '../tools/registry';
 import type { ApprovalEngine } from '../approvals/engine';
 import { classifyTask } from '../economy/task-classifier';
 import { tryFastPath } from '../economy/fast-path';
+import type { CapabilityRegistry } from '../capabilities/registry';
+import { CapabilityMatcher } from '../capabilities/matcher';
+import { CapabilityGapDetector } from '../capabilities/gap-detector';
 
 export interface TaskStore {
   insertMany(tasks: Task[]): Promise<Task[]>;
@@ -79,6 +83,16 @@ export interface CommanderDeps {
    * them the Commander always uses the full pipeline. */
   registry?: InMemoryToolRegistry;
   approvalEngine?: ApprovalEngine;
+  /** Enables capability pre-flight (see lib/capabilities) for objectives
+   * that declare Objective.requiredCapabilities. Optional and additive —
+   * without it (or without `registry`, which the matcher also needs to
+   * check live tool availability), the Commander behaves exactly as it did
+   * before this existed: no pre-flight, no capabilityPlan in the planner's
+   * context. This does not replace or gate the existing agent/tool
+   * dispatch path (ApprovalEngine/BudgetTracker/etc. downstream are
+   * unchanged) — it only informs planning, and hard-blocks only the
+   * unambiguous case where every declared requirement is uncoverable. */
+  capabilityRegistry?: CapabilityRegistry;
 }
 
 export type OrchestrationStatus =
@@ -139,6 +153,55 @@ export class Commander {
       },
     });
 
+    // ---- Capability pre-flight (lib/capabilities) ---------------------------
+    // Purely additive: only runs when the objective actually declares
+    // requiredCapabilities AND both capability deps are wired in. Never
+    // replaces or bypasses ApprovalEngine/BudgetTracker/the tool registry
+    // downstream — a CapabilityAssignment is only ever a pointer to a real
+    // ToolDefinition.slug or AgentDefinition.slug, resolved through the
+    // exact same InMemoryToolRegistry the rest of the pipeline uses.
+    let capabilityPlanForContext: AgentContext['capabilityPlan'];
+    if (objective.requiredCapabilities?.length && this.deps.capabilityRegistry && this.deps.registry) {
+      const matcher = new CapabilityMatcher(this.deps.capabilityRegistry, this.deps.registry);
+      const gapDetector = new CapabilityGapDetector(this.deps.capabilityRegistry, matcher);
+      const required = objective.requiredCapabilities.map((capabilityId) => ({ capabilityId }));
+      const draft = gapDetector.plan(required);
+
+      capabilityPlanForContext = { required, assignments: draft.assignments, gaps: draft.gaps };
+
+      await this.deps.audit.logSystem('capability_plan_created', {
+        metadata: {
+          objectiveId: objective.id,
+          required: objective.requiredCapabilities,
+          assignedCount: draft.assignments.length,
+          gapCount: draft.gaps.length,
+          gaps: draft.gaps,
+        },
+      });
+
+      // Hard-block only the unambiguous case: EVERY declared requirement
+      // gaps. Same conservative philosophy as fast-path only ever firing
+      // on an unambiguous match — a partial gap is informative context for
+      // the planner, not grounds to refuse the whole objective, since the
+      // v1 taxonomy is deliberately small (see docs/CAPABILITY_REGISTRY_V1.md)
+      // and a capable planner/agent may still have a path the taxonomy
+      // doesn't know about yet.
+      if (draft.assignments.length === 0 && required.length > 0) {
+        const gapSummary = draft.gaps.map((g) => `${g.capabilityId} (${g.reason}: ${g.detail})`).join('; ');
+        await this.deps.audit.logSystem('objective_blocked_no_capability_coverage', {
+          status: 'blocked',
+          metadata: { objectiveId: objective.id, gaps: draft.gaps },
+        });
+        return {
+          objective,
+          plan: { id: 'none', objectiveId: objective.id, version: 0, summary: 'Not run — no declared required capability has an available provider.', agentSlugs: [], tasks: [] },
+          tasks: [],
+          status: 'blocked',
+          summary: `Objective "${objective.title}" was not run — none of its declared required capabilities currently have an available provider: ${gapSummary}`,
+        };
+      }
+    }
+
     if (
       (classification.complexity === 'trivial' || classification.complexity === 'lookup') &&
       this.deps.registry &&
@@ -166,7 +229,7 @@ export class Commander {
 
     const plan = await plannerRuntime.plan({
       objective,
-      context: {},
+      context: capabilityPlanForContext ? { capabilityPlan: capabilityPlanForContext } : {},
       availableAgents: [...this.deps.agents.values()],
     });
 

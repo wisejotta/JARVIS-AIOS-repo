@@ -116,6 +116,21 @@ export interface AgentContext {
   businessMemory?: string[];
   executionMemory?: string[];
   knowledgeRefs?: UUID[]; // knowledge_documents / knowledge_chunks ids
+  /** Pre-flight capability coverage, computed by the Commander (see
+   * lib/capabilities) from Objective.requiredCapabilities BEFORE planning
+   * — informational for the planner, never a hard gate by itself (the
+   * Commander only hard-blocks the rare case where every required
+   * capability gaps; see lib/orchestration/commander.ts). Typed loosely
+   * here rather than importing CapabilityPlan directly, to avoid a
+   * circular import between this file and lib/capabilities/types.ts
+   * (which itself imports RiskLevel/ToolExecutionSemantics from here) —
+   * the shape is kept in sync by hand; see lib/capabilities/types.ts for
+   * the authoritative version. */
+  capabilityPlan?: {
+    required: { capabilityId: string; reason?: string }[];
+    assignments: { capabilityId: string; providerType: string; providerRef: string }[];
+    gaps: { capabilityId: string; reason: string; detail: string }[];
+  };
 }
 
 export interface AgentResult {
@@ -250,6 +265,15 @@ export interface Objective {
   actualCostUsd: number;
   createdAt: ISODateTime;
   updatedAt: ISODateTime;
+  /** Capability ids (see lib/capabilities) this objective is already known
+   * to require, if the caller knows that up front — e.g. a UI that lets
+   * someone pick from a checklist, or a future classifier. NOT auto-derived
+   * from rawCommand by anything today; decomposing free text into required
+   * capabilities is real, unimplemented work (most plausibly an LLM step
+   * of its own), not a heuristic like classifyTask's regex patterns. When
+   * absent, the Commander skips capability pre-flight entirely and behaves
+   * exactly as it did before this field existed. */
+  requiredCapabilities?: string[];
 }
 
 export interface PlanningInput {
