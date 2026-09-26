@@ -66,7 +66,7 @@ export class CapabilityMatcher {
           // No definition to check minimumLevel against — treat presence
           // of a declared proficiency as sufficient rather than silently
           // failing closed on missing metadata.
-          return { providerType: 'specialist', providerRef: mapping.providerRef, available: true };
+          return { providerType: 'specialist', providerRef: mapping.providerRef, available: true, proficiency: agentProficiency.proficiency };
         }
         if (!meetsCapabilityLevel(agentProficiency.proficiency, def.minimumLevel)) {
           return {
@@ -74,9 +74,10 @@ export class CapabilityMatcher {
             providerRef: mapping.providerRef,
             available: false,
             reason: `Agent "${mapping.providerRef}" is proficient at ${agentProficiency.proficiency}, below the required minimum ${def.minimumLevel}.`,
+            proficiency: agentProficiency.proficiency,
           };
         }
-        return { providerType: 'specialist', providerRef: mapping.providerRef, available: true };
+        return { providerType: 'specialist', providerRef: mapping.providerRef, available: true, proficiency: agentProficiency.proficiency };
       }
 
       // 'workflow' — modeled in the type system, not implemented yet.

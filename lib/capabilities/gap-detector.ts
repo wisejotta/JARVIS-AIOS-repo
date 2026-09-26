@@ -14,6 +14,7 @@
 
 import { CapabilityMatcher } from './matcher';
 import { CapabilityRegistry } from './registry';
+import { rankCandidates } from './ranking';
 import type { CapabilityAssignment, CapabilityGap, RequiredCapability } from './types';
 import type { ContextRegistry } from '../context/registry';
 import type { ContextResolutionParams } from '../context/types';
@@ -36,9 +37,10 @@ export class CapabilityGapDetector {
     private contextRegistry?: ContextRegistry
   ) {}
 
-  /** For each required capability: an assignment (picking the first
-   * available candidate — first-available, not best-fit; ranking multiple
-   * available candidates is future work) or a gap explaining why not.
+  /** For each required capability: an assignment (picking the best-ranked
+   * available candidate — see lib/capabilities/ranking.ts for the policy;
+   * no cross-provider-type scoring beyond that fixed preference order
+   * exists yet) or a gap explaining why not.
    * `contextParams`, when supplied alongside a contextRegistry at
    * construction time, additionally resolves each assigned capability's
    * requiredContext — a provider being available is necessary but no
@@ -70,7 +72,10 @@ export class CapabilityGapDetector {
         continue;
       }
 
-      const available = match.candidates.find((c) => c.available);
+      // Ranked, not just "first in registration order" — see
+      // lib/capabilities/ranking.ts for the policy (native_tool > mcp >
+      // specialist > workflow; higher proficiency wins among specialists).
+      const available = rankCandidates(match.candidates).find((c) => c.available);
       if (available) {
         if (def.requiredContext?.length && this.contextRegistry && contextParams) {
           const bundle = await this.contextRegistry.resolveMany(def.requiredContext, contextParams);

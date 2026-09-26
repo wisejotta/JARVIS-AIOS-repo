@@ -130,6 +130,13 @@ export interface CapabilityProviderCandidate {
    * above the definition's minimumLevel. */
   available: boolean;
   reason?: string;
+  /** Only populated for providerType 'specialist' — the agent's declared
+   * proficiency at this capability (regardless of whether it clears
+   * minimumLevel; see `available`). Used by lib/capabilities/ranking.ts to
+   * prefer a more proficient specialist over a less proficient one when
+   * more than one qualifies. Native tool/MCP candidates have no comparable
+   * signal at v1 — see ranking.ts's header comment for why. */
+  proficiency?: CapabilityLevel;
 }
 
 export interface CapabilityMatch {

@@ -223,11 +223,48 @@ npm run verify:context
 
 Expected: 10 passed, 0 failed.
 
+## Candidate Ranking
+
+`lib/capabilities/ranking.ts#rankCandidates` — the gap detector no longer
+picks the first available candidate in registration-array order (an
+accident of iteration order, not a real decision); it ranks them first:
+
+1. `native_tool` > `mcp` > `specialist` > `workflow`. A native tool call is
+   direct, cheap, and deterministic; an MCP call crosses the trust
+   boundary `lib/mcp/policy.ts` manages (fine once resolved, but a
+   first-party tool needs no such boundary at all); a specialist costs an
+   entire additional agent planning/execution cycle rather than one direct
+   tool call. `workflow` ranks last because it can never actually be
+   available yet (see `lib/capabilities/matcher.ts`) — asserted for when a
+   workflow engine exists, not exercised today.
+2. Among specialists specifically, higher declared `proficiency`
+   (`CapabilityProviderCandidate.proficiency`, now populated by the
+   matcher) wins.
+3. Everything else is a stable tie-break on original registration order —
+   honestly, because there is no signal analogous to "proficiency" for two
+   native tools or two MCP tools yet, not a hidden second policy.
+
+Verified by `scripts/verify-ranking.ts` (**10/10**) — and every proof
+deliberately registers the WORSE candidate first and the better one
+second, so a test can't accidentally pass just because array order already
+happened to match the right answer (which is exactly how the pre-ranking
+code coincidentally looked correct in the earlier verification scripts:
+native tools were always mapped before specialists in `seed.ts`, so
+"first-available" and "best-ranked" produced the same result by luck,
+never actually proving ranking worked). Confirmed the existing 108 checks
+across the other five suites are unaffected — `rankCandidates` only
+changes tie-breaking among multiple available candidates, and none of the
+existing test capabilities had a case where the old first-available order
+disagreed with the new ranked order.
+
+```
+npm run verify:ranking
+```
+
+Expected: 10 passed, 0 failed.
+
 ## What this is still NOT
 
-- **No ranking.** The gap detector picks the *first* available candidate,
-  not the best one. Multiple available candidates (e.g. three specialists
-  all qualified) aren't compared against each other yet.
 - **No workflow engine.** `providerType: 'workflow'` is modeled in the
   type system so `CapabilityGapReason` can name `missing_workflow`
   meaningfully, but no workflow can ever actually be assigned yet.
@@ -255,11 +292,13 @@ npm run verify:capabilities
 npm run verify:commander-capabilities
 npm run verify:capability-classifier
 npm run verify:context
+npm run verify:ranking
 ```
 
 Current expected totals: 17 passed (capabilities) — 28 passed (commander
 integration, includes the classifier's and context engine's Commander-level
 cases) — 18 passed (capability classifier, standalone) — 10 passed
-(context engine, standalone). 0 failed in each. Together with
-`verify:mcp`'s 35 (see `docs/MCP_FOUNDATION_V1.md`), that's 108 checks
-across the whole stack as of this document's latest revision.
+(context engine, standalone) — 10 passed (ranking, standalone). 0 failed in
+each. Together with `verify:mcp`'s 35 (see `docs/MCP_FOUNDATION_V1.md`),
+that's 118 checks across the whole stack as of this document's latest
+revision.
