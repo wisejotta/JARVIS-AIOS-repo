@@ -9,7 +9,8 @@
     "verify:mcp": "ts-node scripts/verify-mcp.ts",
     "verify:capabilities": "ts-node scripts/verify-capabilities.ts",
     "verify:commander-capabilities": "ts-node scripts/verify-commander-capabilities.ts",
-    "verify:capability-classifier": "ts-node scripts/verify-capability-classifier.ts"
+    "verify:capability-classifier": "ts-node scripts/verify-capability-classifier.ts",
+    "verify:context": "ts-node scripts/verify-context.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

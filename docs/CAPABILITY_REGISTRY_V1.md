@@ -115,18 +115,19 @@ Verified end to end (real `Commander`, real `CapabilityRegistry`/
 `Matcher`/`GapDetector`, the real default tool graph; only the
 `commander` planner agent's `AgentRuntime` is a recording stub, so the
 exact `PlanningInput.context` it receives can be inspected) by
-`scripts/verify-commander-capabilities.ts` — **16/16 passing**, covering:
-no-op when `requiredCapabilities` is absent, full coverage (context
-carries the real assignment, planner still runs), partial coverage
-(not blocked, gaps surfaced alongside the assignment), total gap (hard
-block, planner never called), and capabilityRegistry supplied without the
-tool registry (silently skips pre-flight rather than partially running).
+`scripts/verify-commander-capabilities.ts`, covering: no-op when
+`requiredCapabilities` is absent, full coverage (context carries the real
+assignment, planner still runs), partial coverage (not blocked, gaps
+surfaced alongside the assignment), total gap (hard block, planner never
+called), and capabilityRegistry supplied without the tool registry
+(silently skips pre-flight rather than partially running). Later sections
+below add more cases to this same file as the Capability Classifier and
+Context Engine are wired in — see "How to verify this yourself" at the end
+of this document for the current total.
 
 ```
 npm run verify:commander-capabilities
 ```
-
-Expected: 16 passed, 0 failed.
 
 ## Capability Classifier (the free-text -> required-capabilities step)
 
@@ -172,6 +173,56 @@ npm run verify:capability-classifier
 
 Expected: 18 passed, 0 failed.
 
+## Context Engine (the requiredContext step)
+
+`lib/context/{types,registry,seed}.ts` — a small `ContextRegistry` of
+per-key resolvers, mirroring `CapabilityRegistry`'s own bookkeeping/
+resolution split. `CapabilityGapDetector` now optionally takes a
+`ContextRegistry` (third constructor argument) and, when `plan()` is also
+given `ContextResolutionParams`, resolves each ASSIGNED capability's
+`requiredContext` keys before finalizing it as an assignment. **A provider
+being available is now necessary but no longer sufficient** — a capability
+whose provider exists and is callable, but whose required context can't be
+resolved, correctly becomes a `missing_context` gap instead of a false
+"covered." This fills a gap (`CapabilityGapReason.missing_context`) that
+had existed in the types since the first version of this document but was
+never actually checked by anything.
+
+Deliberately minimal and honest at v1: exactly **one real resolver**
+(`'project'`, read straight off `Objective.projectId`) is registered in
+`lib/context/seed.ts`. `engineering.deploy`'s other two `requiredContext`
+keys — `'deploymentTarget'`, `'environment'` — are left genuinely
+**unregistered**, because no real backing data for them exists anywhere in
+this codebase yet (no per-project deployment settings store). Faking
+resolvers for those would hide exactly the gap this engine exists to
+surface; as a result, `engineering.deploy` currently ALWAYS shows a
+`missing_context` gap in practice, even though its provider (the native
+`deployProduction` tool, or the `engineering` specialist) is available.
+That's the honest current state, not a test artifact.
+
+Same opt-in, fully-backward-compatible pattern as everything else in this
+layer: omit the `ContextRegistry` (from the detector's constructor, or
+from `CommanderDeps.contextRegistry`) and `requiredContext` is simply never
+looked at — exactly the pre-Context-Engine behavior.
+
+Verified by `scripts/verify-context.ts` (**10/10** — resolver registration
+against real `Objective` data, missing-key reporting, a throwing resolver
+caught rather than propagated, the Gap Detector correctly downgrading an
+available-but-context-incomplete capability to a gap, the fully-backward-
+compatible no-`ContextRegistry` path, a capability with no `requiredContext`
+being unaffected either way, and the fully-resolved case producing a real
+assignment carrying the resolved context values) and a new Commander-level
+case in `scripts/verify-commander-capabilities.ts` (now **28/28** — an
+explicit requirement with a real available provider still hard-blocks when
+its context can't be resolved, and the block reason correctly names
+`missing_context`, not a misleading "no provider").
+
+```
+npm run verify:context
+```
+
+Expected: 10 passed, 0 failed.
+
 ## What this is still NOT
 
 - **No ranking.** The gap detector picks the *first* available candidate,
@@ -180,10 +231,17 @@ Expected: 18 passed, 0 failed.
 - **No workflow engine.** `providerType: 'workflow'` is modeled in the
   type system so `CapabilityGapReason` can name `missing_workflow`
   meaningfully, but no workflow can ever actually be assigned yet.
-- **`requiredContext` / `verification` / `prerequisites` are informational
-  only.** Nothing enforces them yet — that's the Context Engine and a
-  verification layer, both still unbuilt (see the JARVIS AIOS roadmap in
-  the jarvis-core project memory).
+- **`verification` / `prerequisites` are still informational only.**
+  `requiredContext` is now enforced (see Context Engine above);
+  `verification` hints and `prerequisites` sequencing are not — no
+  verification layer exists yet, and nothing checks that a capability's
+  prerequisites were actually satisfied first.
+- **Only one real context resolver.** `'project'`, from
+  `Objective.projectId`. Everything else `requiredContext` names across the
+  taxonomy (`'deploymentTarget'`, `'environment'`, `'repository'`,
+  `'credentials'`, etc. if the taxonomy grows) has no backing data source
+  yet — registering a real resolver for one is separate work per data
+  source, not a Context Engine limitation to fix in the abstract.
 - **Only 10 capabilities.** Deliberately small per the original proposal
   ("we don't need hundreds of capabilities immediately... prove the
   architecture, then expand organically").
@@ -195,7 +253,13 @@ npm install
 npm run typecheck
 npm run verify:capabilities
 npm run verify:commander-capabilities
+npm run verify:capability-classifier
+npm run verify:context
 ```
 
-Expected: 17 passed, 0 failed (capabilities), then 16 passed, 0 failed
-(commander integration).
+Current expected totals: 17 passed (capabilities) — 28 passed (commander
+integration, includes the classifier's and context engine's Commander-level
+cases) — 18 passed (capability classifier, standalone) — 10 passed
+(context engine, standalone). 0 failed in each. Together with
+`verify:mcp`'s 35 (see `docs/MCP_FOUNDATION_V1.md`), that's 108 checks
+across the whole stack as of this document's latest revision.

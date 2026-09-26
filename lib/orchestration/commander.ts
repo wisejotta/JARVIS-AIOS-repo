@@ -33,6 +33,7 @@ import type { CapabilityRegistry } from '../capabilities/registry';
 import { CapabilityMatcher } from '../capabilities/matcher';
 import { CapabilityGapDetector } from '../capabilities/gap-detector';
 import { classifyCapabilities } from '../capabilities/classifier';
+import type { ContextRegistry } from '../context/registry';
 
 export interface TaskStore {
   insertMany(tasks: Task[]): Promise<Task[]>;
@@ -94,6 +95,15 @@ export interface CommanderDeps {
    * unchanged) — it only informs planning, and hard-blocks only the
    * unambiguous case where every declared requirement is uncoverable. */
   capabilityRegistry?: CapabilityRegistry;
+  /** Enables the Context Engine step of capability pre-flight: resolving
+   * each assigned capability's CapabilityDefinition.requiredContext keys
+   * (see lib/context). Optional and additive on top of capabilityRegistry
+   * — without it, a capability with an available provider is assigned
+   * outright and requiredContext is simply not checked, exactly as before
+   * this existed. With it, an available provider whose required context
+   * can't be resolved becomes a 'missing_context' gap instead of a false
+   * "covered." */
+  contextRegistry?: ContextRegistry;
 }
 
 export type OrchestrationStatus =
@@ -179,9 +189,10 @@ export class Commander {
 
       if (requiredIds.length > 0) {
         const matcher = new CapabilityMatcher(this.deps.capabilityRegistry, this.deps.registry);
-        const gapDetector = new CapabilityGapDetector(this.deps.capabilityRegistry, matcher);
+        const gapDetector = new CapabilityGapDetector(this.deps.capabilityRegistry, matcher, this.deps.contextRegistry);
         const required = requiredIds.map((capabilityId) => ({ capabilityId }));
-        const draft = gapDetector.plan(required);
+        const contextParams = this.deps.contextRegistry ? { organizationId: this.deps.organizationId, objective } : undefined;
+        const draft = await gapDetector.plan(required, contextParams);
 
         capabilityPlanForContext = { required, assignments: draft.assignments, gaps: draft.gaps };
 

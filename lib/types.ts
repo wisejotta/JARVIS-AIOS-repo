@@ -128,7 +128,7 @@ export interface AgentContext {
    * the authoritative version. */
   capabilityPlan?: {
     required: { capabilityId: string; reason?: string }[];
-    assignments: { capabilityId: string; providerType: string; providerRef: string }[];
+    assignments: { capabilityId: string; providerType: string; providerRef: string; context?: Record<string, unknown> }[];
     gaps: { capabilityId: string; reason: string; detail: string }[];
   };
 }

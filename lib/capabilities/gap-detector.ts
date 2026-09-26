@@ -4,14 +4,19 @@
 // Turns "JARVIS can't do this" into a typed reason JARVIS can act on or
 // explain: no capability definition at all, a definition with no provider
 // mapped, providers mapped but none currently callable (wrong policy/
-// authority state), or a specialist that exists but isn't proficient
-// enough. Read-only, like the matcher — produces a CapabilityPlan's
-// `gaps`, doesn't resolve them.
+// authority state), a specialist that exists but isn't proficient enough,
+// or — as of the Context Engine — a provider that IS available but whose
+// required context can't be resolved. Read-only, like the matcher —
+// produces a CapabilityPlan's `gaps`, doesn't resolve availability itself
+// (that's the matcher) and doesn't resolve context itself (that's
+// ContextRegistry) — this module only decides what each outcome MEANS.
 // ============================================================================
 
 import { CapabilityMatcher } from './matcher';
 import { CapabilityRegistry } from './registry';
 import type { CapabilityAssignment, CapabilityGap, RequiredCapability } from './types';
+import type { ContextRegistry } from '../context/registry';
+import type { ContextResolutionParams } from '../context/types';
 
 export interface CapabilityPlanDraft {
   assignments: CapabilityAssignment[];
@@ -21,13 +26,25 @@ export interface CapabilityPlanDraft {
 export class CapabilityGapDetector {
   constructor(
     private registry: CapabilityRegistry,
-    private matcher: CapabilityMatcher
+    private matcher: CapabilityMatcher,
+    /** Optional — omitting it (or omitting contextParams in plan()) skips
+     * context checking entirely, exactly like before the Context Engine
+     * existed: a capability's requiredContext is simply not looked at, and
+     * an available provider is assigned outright. Fully backward
+     * compatible, same opt-in pattern as capabilityRegistry/registry being
+     * optional on CommanderDeps. */
+    private contextRegistry?: ContextRegistry
   ) {}
 
   /** For each required capability: an assignment (picking the first
    * available candidate — first-available, not best-fit; ranking multiple
-   * available candidates is future work) or a gap explaining why not. */
-  plan(required: RequiredCapability[]): CapabilityPlanDraft {
+   * available candidates is future work) or a gap explaining why not.
+   * `contextParams`, when supplied alongside a contextRegistry at
+   * construction time, additionally resolves each assigned capability's
+   * requiredContext — a provider being available is necessary but no
+   * longer sufficient; unresolvable required context downgrades what would
+   * have been an assignment into a 'missing_context' gap instead. */
+  async plan(required: RequiredCapability[], contextParams?: ContextResolutionParams): Promise<CapabilityPlanDraft> {
     const assignments: CapabilityAssignment[] = [];
     const gaps: CapabilityGap[] = [];
 
@@ -55,6 +72,24 @@ export class CapabilityGapDetector {
 
       const available = match.candidates.find((c) => c.available);
       if (available) {
+        if (def.requiredContext?.length && this.contextRegistry && contextParams) {
+          const bundle = await this.contextRegistry.resolveMany(def.requiredContext, contextParams);
+          if (bundle.missing.length > 0) {
+            gaps.push({
+              capabilityId: req.capabilityId,
+              reason: 'missing_context',
+              detail: `Provider ${available.providerType}:${available.providerRef} is available, but required context could not be resolved: ${bundle.missing.map((m) => `${m.key} (${m.reason})`).join('; ')}`,
+            });
+            continue;
+          }
+          assignments.push({
+            capabilityId: req.capabilityId,
+            providerType: available.providerType,
+            providerRef: available.providerRef,
+            context: bundle.resolved,
+          });
+          continue;
+        }
         assignments.push({
           capabilityId: req.capabilityId,
           providerType: available.providerType,

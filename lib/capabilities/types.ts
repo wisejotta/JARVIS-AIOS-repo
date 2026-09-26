@@ -147,6 +147,13 @@ export interface CapabilityAssignment {
   capabilityId: string;
   providerType: CapabilityProviderType;
   providerRef: string;
+  /** Resolved values for this capability's requiredContext keys — only
+   * present when a ContextRegistry + resolution params were supplied to
+   * CapabilityGapDetector.plan() AND every key resolved successfully. A
+   * capability whose context only partially resolves does not get a
+   * partial assignment; it becomes a 'missing_context' gap instead — see
+   * lib/capabilities/gap-detector.ts. */
+  context?: Record<string, unknown>;
 }
 
 /** The output of the capability layer, handed to the existing runtime. Note

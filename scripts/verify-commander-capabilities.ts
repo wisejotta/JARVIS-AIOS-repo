@@ -18,6 +18,8 @@ import { WORKSPACE_TOOLS } from '../lib/tools/workspace-tool';
 import { InMemoryAuditSink, AuditLogger } from '../lib/audit/logger';
 import { CapabilityRegistry } from '../lib/capabilities/registry';
 import { seedCapabilityRegistry, CAPABILITY_DEFINITIONS } from '../lib/capabilities/seed';
+import { ContextRegistry } from '../lib/context/registry';
+import { seedContextRegistry } from '../lib/context/seed';
 import { Commander, InMemoryTaskStore } from '../lib/orchestration/commander';
 import type { AgentDefinition, AgentInput, AgentResult, AgentRuntime, Objective, Plan, PlanningInput, Task, TaskResult, VerificationResult } from '../lib/types';
 
@@ -298,6 +300,58 @@ async function main() {
     check(
       'Inferred capability with a total gap: no objective_blocked_no_capability_coverage event (that path is explicit-only)',
       !events.some((e) => e.action === 'objective_blocked_no_capability_coverage')
+    );
+  }
+
+  // ---- 8. Commander + Context Engine: explicit requirement, real provider, ------
+  // ---- unresolvable context -> hard block, with the reason naming the ------------
+  // ---- missing context keys, not a misleading "no provider" message --------------
+  // Only wired in for this one test (newCommander's helper deliberately
+  // has no contextRegistry, so tests 1-7 above are unaffected and still
+  // prove the pre-Context-Engine-compatible path).
+  {
+    const contextRegistry = new ContextRegistry();
+    seedContextRegistry(contextRegistry);
+    const runtime = new RecordingPlannerRuntime();
+    const auditSink = new InMemoryAuditSink();
+    const audit = new AuditLogger(auditSink, 'org-verify');
+    const commander = new Commander({
+      organizationId: 'org-verify',
+      orgAutonomy: 'supervised',
+      agents: new Map([['commander', commanderAgent]]),
+      runtimes: new Map([['commander', runtime]]),
+      taskStore: new InMemoryTaskStore(),
+      audit,
+      registry: toolRegistry,
+      capabilityRegistry,
+      contextRegistry,
+    });
+    // Explicit requirement (not inferred) -> eligible to hard-block.
+    // engineering.deploy's provider IS available (deployProduction), but
+    // its requiredContext ('deploymentTarget', 'environment') has no real
+    // resolver registered anywhere (see lib/context/seed.ts) -> total gap
+    // by missing_context, even with projectId set on the objective.
+    const objective = makeObjective('obj-8', ['engineering.deploy']);
+    objective.projectId = 'proj-123';
+    const report = await commander.runObjective(objective);
+    const events = await auditSink.list('org-verify');
+    const planEvent = events.find((e) => e.action === 'capability_plan_created');
+
+    check(
+      'Explicit requirement with an available provider but unresolvable required context: still hard-blocked',
+      report.status === 'blocked',
+      report.status
+    );
+    check('Explicit + missing context: planner was never called', runtime.planCalls.length === 0);
+    check(
+      "Explicit + missing context: the gap reason is 'missing_context', not a misleading 'no provider'",
+      (planEvent?.metadata as any)?.gaps?.[0]?.reason === 'missing_context',
+      JSON.stringify(planEvent?.metadata)
+    );
+    check(
+      'Explicit + missing context: block summary names the actual missing context keys',
+      report.summary.includes('deploymentTarget') && report.summary.includes('environment'),
+      report.summary
     );
   }
 

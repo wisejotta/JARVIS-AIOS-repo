@@ -197,7 +197,7 @@ async function main() {
   });
   capabilityRegistry.registerProviderMapping({ capabilityId: 'test.workflow_only', providerType: 'workflow', providerRef: 'wf.not.implemented' });
 
-  const plan = gapDetector.plan([
+  const plan = await gapDetector.plan([
     { capabilityId: 'research.web_search' },
     { capabilityId: 'engineering.deploy' },
     { capabilityId: 'this.capability.does.not.exist' },
