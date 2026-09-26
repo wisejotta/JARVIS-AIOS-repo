@@ -32,6 +32,7 @@ import { tryFastPath } from '../economy/fast-path';
 import type { CapabilityRegistry } from '../capabilities/registry';
 import { CapabilityMatcher } from '../capabilities/matcher';
 import { CapabilityGapDetector } from '../capabilities/gap-detector';
+import { classifyCapabilities } from '../capabilities/classifier';
 
 export interface TaskStore {
   insertMany(tasks: Task[]): Promise<Task[]>;
@@ -161,44 +162,65 @@ export class Commander {
     // ToolDefinition.slug or AgentDefinition.slug, resolved through the
     // exact same InMemoryToolRegistry the rest of the pipeline uses.
     let capabilityPlanForContext: AgentContext['capabilityPlan'];
-    if (objective.requiredCapabilities?.length && this.deps.capabilityRegistry && this.deps.registry) {
-      const matcher = new CapabilityMatcher(this.deps.capabilityRegistry, this.deps.registry);
-      const gapDetector = new CapabilityGapDetector(this.deps.capabilityRegistry, matcher);
-      const required = objective.requiredCapabilities.map((capabilityId) => ({ capabilityId }));
-      const draft = gapDetector.plan(required);
+    if (this.deps.capabilityRegistry && this.deps.registry) {
+      // Two very different sources for "what capabilities does this need,"
+      // and they are NOT treated the same:
+      //   - explicit: the caller (a UI, an upstream system) ASSERTED these
+      //     are required. Trusted enough to hard-block the objective if
+      //     none of them are coverable.
+      //   - inferred: classifyCapabilities' regex heuristic GUESSED these
+      //     from rawCommand. Never trusted enough to block anything — a
+      //     misfiring pattern must never be able to silently refuse real
+      //     work. Purely informational context for the planner.
+      // See lib/capabilities/classifier.ts's header comment for the full
+      // reasoning behind this asymmetry.
+      const isExplicit = !!objective.requiredCapabilities?.length;
+      const requiredIds = isExplicit ? objective.requiredCapabilities! : classifyCapabilities(objective.rawCommand);
 
-      capabilityPlanForContext = { required, assignments: draft.assignments, gaps: draft.gaps };
+      if (requiredIds.length > 0) {
+        const matcher = new CapabilityMatcher(this.deps.capabilityRegistry, this.deps.registry);
+        const gapDetector = new CapabilityGapDetector(this.deps.capabilityRegistry, matcher);
+        const required = requiredIds.map((capabilityId) => ({ capabilityId }));
+        const draft = gapDetector.plan(required);
 
-      await this.deps.audit.logSystem('capability_plan_created', {
-        metadata: {
-          objectiveId: objective.id,
-          required: objective.requiredCapabilities,
-          assignedCount: draft.assignments.length,
-          gapCount: draft.gaps.length,
-          gaps: draft.gaps,
-        },
-      });
+        capabilityPlanForContext = { required, assignments: draft.assignments, gaps: draft.gaps };
 
-      // Hard-block only the unambiguous case: EVERY declared requirement
-      // gaps. Same conservative philosophy as fast-path only ever firing
-      // on an unambiguous match — a partial gap is informative context for
-      // the planner, not grounds to refuse the whole objective, since the
-      // v1 taxonomy is deliberately small (see docs/CAPABILITY_REGISTRY_V1.md)
-      // and a capable planner/agent may still have a path the taxonomy
-      // doesn't know about yet.
-      if (draft.assignments.length === 0 && required.length > 0) {
-        const gapSummary = draft.gaps.map((g) => `${g.capabilityId} (${g.reason}: ${g.detail})`).join('; ');
-        await this.deps.audit.logSystem('objective_blocked_no_capability_coverage', {
-          status: 'blocked',
-          metadata: { objectiveId: objective.id, gaps: draft.gaps },
+        await this.deps.audit.logSystem(isExplicit ? 'capability_plan_created' : 'capability_plan_inferred', {
+          metadata: {
+            objectiveId: objective.id,
+            source: isExplicit ? 'explicit' : 'inferred',
+            required: requiredIds,
+            assignedCount: draft.assignments.length,
+            gapCount: draft.gaps.length,
+            gaps: draft.gaps,
+          },
         });
-        return {
-          objective,
-          plan: { id: 'none', objectiveId: objective.id, version: 0, summary: 'Not run — no declared required capability has an available provider.', agentSlugs: [], tasks: [] },
-          tasks: [],
-          status: 'blocked',
-          summary: `Objective "${objective.title}" was not run — none of its declared required capabilities currently have an available provider: ${gapSummary}`,
-        };
+
+        // Hard-block only the unambiguous case (every declared requirement
+        // gaps) AND only when the requirement was explicit. Same
+        // conservative philosophy as fast-path only ever firing on an
+        // unambiguous match — a partial gap is informative context for the
+        // planner, not grounds to refuse the whole objective, since the
+        // v1 taxonomy is deliberately small (see
+        // docs/CAPABILITY_REGISTRY_V1.md) and a capable planner/agent may
+        // still have a path the taxonomy doesn't know about yet. An
+        // INFERRED total gap never blocks, full stop — it's a guess, not
+        // an assertion, and treating it as grounds to refuse work would
+        // let a misfiring regex silently break real objectives.
+        if (isExplicit && draft.assignments.length === 0) {
+          const gapSummary = draft.gaps.map((g) => `${g.capabilityId} (${g.reason}: ${g.detail})`).join('; ');
+          await this.deps.audit.logSystem('objective_blocked_no_capability_coverage', {
+            status: 'blocked',
+            metadata: { objectiveId: objective.id, gaps: draft.gaps },
+          });
+          return {
+            objective,
+            plan: { id: 'none', objectiveId: objective.id, version: 0, summary: 'Not run — no declared required capability has an available provider.', agentSlugs: [], tasks: [] },
+            tasks: [],
+            status: 'blocked',
+            summary: `Objective "${objective.title}" was not run — none of its declared required capabilities currently have an available provider: ${gapSummary}`,
+          };
+        }
       }
     }
 

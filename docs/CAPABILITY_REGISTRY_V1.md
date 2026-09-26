@@ -128,14 +128,52 @@ npm run verify:commander-capabilities
 
 Expected: 16 passed, 0 failed.
 
+## Capability Classifier (the free-text -> required-capabilities step)
+
+`lib/capabilities/classifier.ts#classifyCapabilities(instruction)` — a
+conservative regex/keyword heuristic, deliberately in the same spirit as
+`classifyTask` but optimizing in the OPPOSITE direction. `classifyTask`
+classifies UP when unsure (under-provisioning a real task is worse).
+`classifyCapabilities` classifies NARROW when unsure — returning fewer
+ids, or none — because a false-positive capability match risks wrongly
+suggesting a requirement the request never had. Most instructions
+correctly yield `[]`; that is the expected, conservative answer for a
+10-capability taxonomy, not a failure of the classifier.
+
+**The Commander now calls this automatically** when `capabilityRegistry` +
+`registry` are wired in and the objective did NOT declare explicit
+`requiredCapabilities` — but the two sources are treated asymmetrically,
+and this distinction is load-bearing:
+
+| source | can hard-block on total gap? |
+|---|---|
+| `Objective.requiredCapabilities` (caller-asserted) | **yes** |
+| `classifyCapabilities(rawCommand)` (heuristic guess) | **no, never** |
+
+An inferred capability is always informational-only in the planner's
+context, logged as `capability_plan_inferred` (vs `capability_plan_created`
+for explicit) with `metadata.source` set accordingly — regardless of how
+total the gap is. A misfiring regex must never be able to silently refuse
+someone's real work; only an explicit caller assertion earns that power.
+
+Verified by `scripts/verify-capability-classifier.ts` (**18/18** — one
+positive case per real capability with no cross-matches, several
+ambiguous/unrelated negative cases, empty/whitespace input, a
+multi-capability compound instruction, and a drift check that every id the
+classifier can emit still exists in `CAPABILITY_DEFINITIONS`) and by the
+new cases in `scripts/verify-commander-capabilities.ts` (**24/24** total
+now — added: inferred capability from `rawCommand` informs context and is
+never blocking, including against a deliberately gap-only registry proving
+a *total* inferred gap still doesn't block).
+
+```
+npm run verify:capability-classifier
+```
+
+Expected: 18 passed, 0 failed.
+
 ## What this is still NOT
 
-- **No automatic decomposition of free text into required capabilities.**
-  `Objective.requiredCapabilities` must be supplied by the caller (a UI
-  checklist, an upstream system) — `classifyTask` (regex-based complexity/
-  budget classification) is a different, already-existing mechanism and
-  was deliberately left untouched; teaching it (or a new LLM-backed step)
-  to emit capability ids is real, separate, harder work, not done here.
 - **No ranking.** The gap detector picks the *first* available candidate,
   not the best one. Multiple available candidates (e.g. three specialists
   all qualified) aren't compared against each other yet.

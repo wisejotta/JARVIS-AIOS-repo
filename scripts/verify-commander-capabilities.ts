@@ -17,7 +17,7 @@ import { DEMO_TOOLS } from '../lib/tools/demo-tools';
 import { WORKSPACE_TOOLS } from '../lib/tools/workspace-tool';
 import { InMemoryAuditSink, AuditLogger } from '../lib/audit/logger';
 import { CapabilityRegistry } from '../lib/capabilities/registry';
-import { seedCapabilityRegistry } from '../lib/capabilities/seed';
+import { seedCapabilityRegistry, CAPABILITY_DEFINITIONS } from '../lib/capabilities/seed';
 import { Commander, InMemoryTaskStore } from '../lib/orchestration/commander';
 import type { AgentDefinition, AgentInput, AgentResult, AgentRuntime, Objective, Plan, PlanningInput, Task, TaskResult, VerificationResult } from '../lib/types';
 
@@ -212,6 +212,92 @@ async function main() {
       'capabilityRegistry without the tool registry: pre-flight is skipped entirely (no crash, no partial behavior)',
       report.status !== 'blocked' && runtime.planCalls[0]?.context.capabilityPlan === undefined,
       report.status
+    );
+  }
+
+  // ---- 6. Inferred (from rawCommand, no explicit requiredCapabilities) ----------
+  // Objective declares nothing explicitly, but its rawCommand has a clear,
+  // classifiable signal (see lib/capabilities/classifier.ts). Pre-flight
+  // should still run, using the real default tool graph where
+  // 'engineering.deploy' IS coverable (deployProduction is registered).
+  {
+    const runtime = new RecordingPlannerRuntime();
+    const { commander, auditSink } = newCommander(runtime);
+    const objective = makeObjective('obj-6');
+    objective.rawCommand = 'Please deploy the app to production';
+    const report = await commander.runObjective(objective);
+    const events = await auditSink.list('org-verify');
+    const planEvent = events.find((e) => e.action === 'capability_plan_inferred');
+
+    check('Inferred capability from rawCommand: not blocked', report.status !== 'blocked', report.status);
+    check(
+      'Inferred capability from rawCommand: context.capabilityPlan carries the inferred assignment (deployProduction)',
+      runtime.planCalls[0]?.context.capabilityPlan?.assignments.some((a) => a.providerRef === 'deployProduction') ?? false,
+      JSON.stringify(runtime.planCalls[0]?.context.capabilityPlan)
+    );
+    check(
+      'Inferred capability from rawCommand: logged as capability_plan_inferred (not capability_plan_created) with source: "inferred"',
+      (planEvent?.metadata as any)?.source === 'inferred',
+      JSON.stringify(planEvent?.metadata)
+    );
+    check(
+      'Inferred capability from rawCommand: no capability_plan_created (explicit-source) event also logged',
+      !events.some((e) => e.action === 'capability_plan_created')
+    );
+  }
+
+  // ---- 7. Inferred capability that totally gaps -> still NEVER blocks -----------
+  // Every seeded capability has BOTH a tool mapping AND a specialist
+  // mapping (from AGENT_CAPABILITIES) — a specialist candidate's
+  // availability never depends on the tool registry at all, so an empty
+  // tool registry alone can't produce a genuine total gap for any of the
+  // real 10 ids. To get a real total-gap scenario without inventing a
+  // fake capability id, this uses a bespoke registry carrying ONLY
+  // 'engineering.deploy''s definition + its native_tool mapping (no
+  // specialist, no mcp) paired with an empty tool registry — zero
+  // candidates can possibly be available. Because this requirement is
+  // inferred, not asserted by a caller, it must not be allowed to block
+  // the objective no matter how total the gap is.
+  {
+    const gapOnlyRegistry = new CapabilityRegistry();
+    const deployDef = CAPABILITY_DEFINITIONS.find((d) => d.id === 'engineering.deploy')!;
+    gapOnlyRegistry.registerDefinition(deployDef);
+    gapOnlyRegistry.registerProviderMapping({ capabilityId: 'engineering.deploy', providerType: 'native_tool', providerRef: 'deployProduction' });
+    const emptyToolRegistry = new InMemoryToolRegistry();
+
+    const runtime = new RecordingPlannerRuntime();
+    const auditSink = new InMemoryAuditSink();
+    const audit = new AuditLogger(auditSink, 'org-verify');
+    const commander = new Commander({
+      organizationId: 'org-verify',
+      orgAutonomy: 'supervised',
+      agents: new Map([['commander', commanderAgent]]),
+      runtimes: new Map([['commander', runtime]]),
+      taskStore: new InMemoryTaskStore(),
+      audit,
+      registry: emptyToolRegistry,
+      capabilityRegistry: gapOnlyRegistry,
+    });
+    const objective = makeObjective('obj-7');
+    objective.rawCommand = 'Please deploy the app to production';
+    const report = await commander.runObjective(objective);
+    const events = await auditSink.list('org-verify');
+    const planEvent = events.find((e) => e.action === 'capability_plan_inferred');
+
+    check(
+      'Inferred capability with a TOTAL gap (empty tool registry): still not blocked',
+      report.status !== 'blocked',
+      report.status
+    );
+    check('Inferred capability with a total gap: planner was still called', runtime.planCalls.length === 1);
+    check(
+      'Inferred capability with a total gap: audit event shows assignedCount 0, gapCount 1 — the gap is visible, just not blocking',
+      (planEvent?.metadata as any)?.assignedCount === 0 && (planEvent?.metadata as any)?.gapCount === 1,
+      JSON.stringify(planEvent?.metadata)
+    );
+    check(
+      'Inferred capability with a total gap: no objective_blocked_no_capability_coverage event (that path is explicit-only)',
+      !events.some((e) => e.action === 'objective_blocked_no_capability_coverage')
     );
   }
 
