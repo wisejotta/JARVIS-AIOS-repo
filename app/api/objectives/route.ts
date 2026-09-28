@@ -2,7 +2,13 @@
 // POST /api/objectives
 // ============================================================================
 // The Command Center's "What should JARVIS do?" input lands here. Body:
-//   { title: string, rawCommand: string, projectId?: string }
+//   { title: string, rawCommand: string, projectId?: string,
+//     requiredCapabilities?: string[] }
+// `requiredCapabilities` (optional) are caller-ASSERTED capability ids from
+// lib/capabilities; if every one has no available provider/context the
+// Commander refuses the objective before planning. When omitted, the
+// Commander infers advisory-only capabilities from rawCommand (which can
+// never block) — see lib/orchestration/commander.ts.
 // Runs the full pipeline synchronously (spec §23) and returns the
 // OrchestrationReport. Long-running objectives should move this behind a
 // queue (spec §57) — this route is the synchronous MVP version.
@@ -12,6 +18,10 @@ import { NextResponse } from 'next/server';
 import type { Objective } from '../../../lib/types';
 import { getJarvisContext, resolveOrganizationId } from '../../../lib/server/jarvis-context';
 
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((id) => typeof id === 'string' && id.trim().length > 0);
+}
+
 export async function POST(request: Request) {
   const organizationId = resolveOrganizationId(request);
   const body = await request.json().catch(() => null);
@@ -19,6 +29,14 @@ export async function POST(request: Request) {
   if (!body || typeof body.title !== 'string' || typeof body.rawCommand !== 'string') {
     return NextResponse.json(
       { error: 'Request body must include { title: string, rawCommand: string }' },
+      { status: 400 }
+    );
+  }
+
+  const requiredCapabilities: unknown = body.requiredCapabilities;
+  if (requiredCapabilities !== undefined && !isNonEmptyStringArray(requiredCapabilities)) {
+    return NextResponse.json(
+      { error: 'requiredCapabilities, when provided, must be an array of non-empty capability id strings' },
       { status: 400 }
     );
   }
@@ -36,6 +54,7 @@ export async function POST(request: Request) {
     actualCostUsd: 0,
     createdAt: now,
     updatedAt: now,
+    ...(isNonEmptyStringArray(requiredCapabilities) ? { requiredCapabilities } : {}),
   };
 
   try {

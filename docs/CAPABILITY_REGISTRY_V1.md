@@ -1,11 +1,16 @@
-# Capability Registry — v1 (in progress, not yet wired into dispatch)
+# Capability Registry — v1 (live in the Commander / Objectives path)
 
-**Status:** first layer implemented and verified standalone. **Not yet
-called by the Commander or LLMAgentRuntime** — see "What this is NOT yet"
-below before assuming a task's tools get chosen this way today.
-**Verification:** `scripts/verify-capabilities.ts` — 17/17 checks passing
-against the real `InMemoryToolRegistry` (with the actual default demo tool
-set registered) and the real, frozen MCP foundation (`mcp-foundation-v1`).
+**Status:** implemented, verified, and **live**: the real
+`POST /api/objectives` -> `getJarvisContext()` -> `Commander` path now runs
+capability/context pre-flight (see "Live integration" below). It remains a
+*planning* layer only — it never executes anything; the existing planner ->
+agent runtime -> tool registry -> governance path is unchanged and still
+authoritative.
+**Verification:** `scripts/verify-capabilities.ts` — 17/17 against the real
+`InMemoryToolRegistry` and the frozen MCP foundation (`mcp-foundation-v1`);
+plus the Commander/classifier/context/ranking suites and the live-path
+suite `scripts/verify-live-capability-path.ts` (37/37, drives the real
+route handler). Current totals are at the end of this document.
 
 ## Why this layer exists
 
@@ -43,7 +48,8 @@ decision of its own).
   named agent has a declared `AgentCapability` at or above the
   definition's `minimumLevel`.
 - `lib/capabilities/gap-detector.ts` — `CapabilityGapDetector`: turns each
-  required capability into an assignment (first available candidate) or a
+  required capability into an assignment (best-ranked available candidate; see
+  Candidate Ranking below) or a
   typed `CapabilityGap` (`no_provider` / `missing_authority` /
   `no_specialist` / `missing_workflow` / ... — the other reasons in
   `CapabilityGapReason` are reserved for the not-yet-built Context Engine
@@ -263,6 +269,91 @@ npm run verify:ranking
 
 Expected: 10 passed, 0 failed.
 
+## Live integration (POST /api/objectives -> Commander)
+
+Until this commit, everything above was built and tested but **dormant**:
+`getJarvisContext()` constructed the live `Commander` without
+`capabilityRegistry` / `contextRegistry`, so pre-flight never ran for a real
+objective. That is fixed; the actual runtime construction path is now:
+
+```
+POST /api/objectives                      app/api/objectives/route.ts
+  body: { title, rawCommand, projectId?, requiredCapabilities?: string[] }
+  -> getJarvisContext(orgId)              lib/server/jarvis-context.ts  (cached per org)
+       builds ONCE, shares by reference:
+         runtime.toolRegistry             the single executable tool registry
+         capabilityRegistry               new CapabilityRegistry() + seedCapabilityRegistry()
+         contextRegistry                  new ContextRegistry()    + seedContextRegistry()
+       -> new Commander({ ..., registry: runtime.toolRegistry,
+                               capabilityRegistry, contextRegistry })
+  -> Commander.runObjective(objective)
+       task classification (unchanged)
+       requiredIds = explicit objective.requiredCapabilities   (source: explicit)
+                     else classifyCapabilities(rawCommand)      (source: inferred)
+       CapabilityMatcher(capabilityRegistry, runtime.toolRegistry)  live availability
+       ContextRegistry.resolveMany(def.requiredContext)             per assigned capability
+       CapabilityGapDetector.plan()  -> rankCandidates() picks the provider
+       audit: capability_plan_created | capability_plan_inferred
+       context.capabilityPlan -> existing planner (plannerRuntime.plan)
+  -> existing agent runtime -> tool/MCP registry -> ApprovalEngine/BudgetTracker -> audit
+```
+
+There is exactly one `CapabilityRegistry`, one `ContextRegistry`, and one
+executable tool registry per org context; the Commander holds the same
+instances the context exposes (`ctx.capabilityRegistry`,
+`ctx.contextRegistry`), not copies. `JarvisContext.capabilityRegistry` is
+unrelated to the older `capabilities` map (`AgentCapabilityProfile` role
+profiles) that is also passed to `Commander` — a name collision, two
+different systems.
+
+**Explicit vs inferred (unchanged, now live):**
+
+| source | how it arrives | can hard-block? |
+|---|---|---|
+| explicit | `requiredCapabilities` in the request body (validated: array of non-empty strings, else 400) | yes — only when **every** declared capability is a gap; the planner is then never called |
+| inferred | `classifyCapabilities(rawCommand)` when nothing explicit was declared | **never**, even at a 100% gap; advisory context only |
+
+A *partial* explicit gap does not block; the planner receives the plan with
+both assignments and gaps.
+
+**Context resolution (live):** only `'project'` (from `Objective.projectId`)
+is backed by real data. `engineering.deploy` requires `deploymentTarget` and
+`environment`, which have no resolver, so in the live configuration
+`engineering.deploy` is **always** a `missing_context` gap even though its
+provider is available. Consequences, by design and not a bug: an
+*explicit* `['engineering.deploy']` objective is refused before planning
+with a summary naming the missing keys; an *inferred* deploy (e.g. "deploy to
+production") is audited as a total gap but still reaches the planner. Missing
+context is never converted into success.
+
+**Backward compatibility:** an objective with no explicit requirement and no
+inferable capability (e.g. "Summarize this document") reaches the planner with
+`context === {}` and produces no capability audit events. A `Commander`
+constructed without `capabilityRegistry`/`contextRegistry` ignores
+`requiredCapabilities` entirely.
+
+**MCP:** MCP tools registered into the live tool registry are candidates
+through the identical matcher path as native tools. A fail-closed MCP tool
+(no JARVIS-owned policy entry, `allowedAgents: []`) stays unavailable
+(`missing_authority`). Capability planning never calls an MCP server. The
+frozen MCP Foundation v1 invariants are untouched.
+
+Verified by `scripts/verify-live-capability-path.ts` (37 checks): it calls
+the real exported `POST`/`GET` route handlers with real `Request`s, against
+the real `getJarvisContext()` per throwaway org, observing the planner via a
+passthrough wrapper on the live `commander` runtime entry. Test-only
+capability fixtures (`test.live_*`) are registered into a per-test context's
+live registries, never into `seed.ts`. It was mutation-checked: with the
+Commander built the old way (no capability/context deps) 22 of its checks
+fail; with only `contextRegistry` omitted (registry present, context engine
+absent — where `engineering.deploy` is falsely "covered") 10 fail.
+
+```
+npm run verify:live-capabilities
+```
+
+Needs `npm install` (the route imports `next/server`).
+
 ## What this is still NOT
 
 - **No workflow engine.** `providerType: 'workflow'` is modeled in the
@@ -288,17 +379,16 @@ Expected: 10 passed, 0 failed.
 ```
 npm install
 npm run typecheck
+npm run verify:mcp
 npm run verify:capabilities
 npm run verify:commander-capabilities
 npm run verify:capability-classifier
 npm run verify:context
 npm run verify:ranking
+npm run verify:live-capabilities
 ```
 
-Current expected totals: 17 passed (capabilities) — 28 passed (commander
-integration, includes the classifier's and context engine's Commander-level
-cases) — 18 passed (capability classifier, standalone) — 10 passed
-(context engine, standalone) — 10 passed (ranking, standalone). 0 failed in
-each. Together with `verify:mcp`'s 35 (see `docs/MCP_FOUNDATION_V1.md`),
-that's 118 checks across the whole stack as of this document's latest
-revision.
+Current expected totals: mcp 35, capabilities 17, commander-capabilities 28,
+capability-classifier 18, context 10, ranking 10, live-capabilities 37 =
+**155 checks, 0 failed** (118 pre-existing + 37 live-path). No `build` or
+`test` npm script is defined in `package.json`.

@@ -14,6 +14,10 @@ import { buildRuntimeGraph, type RuntimeGraph } from '../config/runtime-mode';
 import { buildAgentDefinitions, buildAgentRuntimes, type AgentToolPlans } from '../agents/demo-agents';
 import { AGENT_CAPABILITY_PROFILES } from '../agents/capability-profiles';
 import { Commander } from '../orchestration/commander';
+import { CapabilityRegistry } from '../capabilities/registry';
+import { seedCapabilityRegistry } from '../capabilities/seed';
+import { ContextRegistry } from '../context/registry';
+import { seedContextRegistry } from '../context/seed';
 import { RuleBasedController } from '../controller/ai-controller';
 import { InMemoryEscalationStore } from '../controller/escalation-store';
 import { InMemoryCollaborationBus } from '../collaboration/bus';
@@ -31,6 +35,16 @@ export interface JarvisContext {
    * actually requires approval; see ApprovalEngine.requiresApproval. Not
    * derivable from `runtime` alone, so exposed here explicitly. */
   orgAutonomy: AutonomyLevel;
+  /** The ONE live capability catalog (lib/capabilities) — seeded from
+   * CAPABILITY_DEFINITIONS / CAPABILITY_PROVIDER_MAPPINGS / AGENT_CAPABILITIES
+   * exactly as the verification suites seed theirs. The same instance is
+   * handed to `commander`; it is not a copy. Distinct from `commander`'s
+   * `capabilities` dep (the older AgentCapabilityProfile role map). */
+  capabilityRegistry: CapabilityRegistry;
+  /** The ONE live context resolver registry (lib/context) — same instance
+   * handed to `commander`. Only genuinely backed resolvers are registered
+   * (see lib/context/seed.ts); unresolvable keys stay `missing_context`. */
+  contextRegistry: ContextRegistry;
   agents: Map<string, AgentDefinition>;
   agentRuntimes: Map<string, AgentRuntime>;
   commander: Commander;
@@ -80,6 +94,19 @@ export function getJarvisContext(organizationId: UUID): JarvisContext {
   });
 
   const capabilities = new Map(Object.entries(AGENT_CAPABILITY_PROFILES));
+
+  // Capability/context pre-flight (lib/capabilities, lib/context): a planning
+  // layer in front of the existing planner/runtime, never an execution path.
+  // Built exactly once, here, and shared by reference — the Commander below
+  // and anything else reading `context.capabilityRegistry` see the same
+  // registry. The capability Matcher cross-references `runtime.toolRegistry`
+  // (the single executable tool registry), so availability is live, not
+  // inferred from static mappings.
+  const capabilityRegistry = new CapabilityRegistry();
+  seedCapabilityRegistry(capabilityRegistry);
+  const contextRegistry = new ContextRegistry();
+  seedContextRegistry(contextRegistry);
+
   const escalations = new InMemoryEscalationStore();
   const collaboration = new InMemoryCollaborationBus();
   const controlSurface = new InMemoryOrgControlSurface();
@@ -113,12 +140,16 @@ export function getJarvisContext(organizationId: UUID): JarvisContext {
     controlSurface,
     registry: runtime.toolRegistry,
     approvalEngine: runtime.approvalEngine,
+    capabilityRegistry,
+    contextRegistry,
   });
 
   const context: JarvisContext = {
     organizationId,
     runtime,
     orgAutonomy: DEFAULT_ORG_AUTONOMY,
+    capabilityRegistry,
+    contextRegistry,
     agents,
     agentRuntimes,
     commander,

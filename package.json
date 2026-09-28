@@ -11,7 +11,8 @@
     "verify:commander-capabilities": "ts-node scripts/verify-commander-capabilities.ts",
     "verify:capability-classifier": "ts-node scripts/verify-capability-classifier.ts",
     "verify:context": "ts-node scripts/verify-context.ts",
-    "verify:ranking": "ts-node scripts/verify-ranking.ts"
+    "verify:ranking": "ts-node scripts/verify-ranking.ts",
+    "verify:live-capabilities": "ts-node scripts/verify-live-capability-path.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",
