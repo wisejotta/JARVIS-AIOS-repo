@@ -7,7 +7,7 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "outDir": "dist",
-    "types": ["node"]
+    "types": ["node", "jest"]
   },
-  "include": ["lib/**/*.ts"]
+  "include": ["lib/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "app/**/*.ts"]
 }

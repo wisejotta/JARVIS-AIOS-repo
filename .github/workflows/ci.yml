@@ -1,0 +1,35 @@
+name: CI
+
+# Runs on a real GitHub-hosted runner with real network access — the exact
+# thing docs/ROADMAP_STATUS.md flags this sandbox could not do (no registry
+# access here, so `npm install` / `npm run typecheck` / `npm test` could
+# only be verified against a local, stubbed harness). This workflow is
+# untested against a live GitHub Actions run as of the commit that added
+# it, for the same reason; review its first real run before relying on it.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test (runs the mcp / capabilities / commander / classifier / context / ranking / live-capability-path suites)
+        run: npm test
+
+      - name: Build
+        run: npm run build

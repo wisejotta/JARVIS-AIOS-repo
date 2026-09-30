@@ -376,9 +376,16 @@ Needs `npm install` (the route imports `next/server`).
 
 ## How to verify this yourself
 
+Every suite below now also runs as a real Jest test (`npm test` — see
+`docs/ROADMAP_STATUS.md`, "Resolved: automated testing"). The standalone
+`npm run verify:*` commands still work exactly as before and are the
+quickest way to see one suite's console output directly:
+
 ```
 npm install
 npm run typecheck
+npm test                              # all suites, via Jest
+# -- or, individually --
 npm run verify:mcp
 npm run verify:capabilities
 npm run verify:commander-capabilities

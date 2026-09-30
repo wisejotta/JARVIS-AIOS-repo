@@ -5,6 +5,8 @@
   "description": "JARVIS orchestration core: types, tool registry, mock agent runtime, Commander, approval engine, audit logger, and a runnable demo workflow.",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "jest",
     "demo": "ts-node lib/orchestration/demo-workflow.ts",
     "verify:mcp": "ts-node scripts/verify-mcp.ts",
     "verify:capabilities": "ts-node scripts/verify-capabilities.ts",
@@ -19,7 +21,10 @@
     "next": "^14.2.0"
   },
   "devDependencies": {
+    "@types/jest": "^29.5.12",
     "@types/node": "^20.0.0",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.1.2",
     "ts-node": "^10.9.0",
     "typescript": "^5.4.0"
   }

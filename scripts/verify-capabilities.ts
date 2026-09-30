@@ -23,10 +23,18 @@ import { CapabilityMatcher } from '../lib/capabilities/matcher';
 import { CapabilityGapDetector } from '../lib/capabilities/gap-detector';
 import { seedCapabilityRegistry, CAPABILITY_DEFINITIONS } from '../lib/capabilities/seed';
 
+export interface CheckResult {
+  label: string;
+  passed: boolean;
+  detail?: string;
+}
+
 let passCount = 0;
 let failCount = 0;
+let results: CheckResult[] = [];
 
 function check(label: string, condition: boolean, detail?: string): void {
+  results.push({ label, passed: condition, detail });
   if (condition) {
     passCount += 1;
     console.log(`  PASS  ${label}`);
@@ -36,7 +44,10 @@ function check(label: string, condition: boolean, detail?: string): void {
   }
 }
 
-async function main() {
+export async function main(): Promise<{ passCount: number; failCount: number; results: CheckResult[] }> {
+  passCount = 0;
+  failCount = 0;
+  results = [];
   console.log('=== Capability Layer Verification ===\n');
 
   // ---- Setup: the REAL default tool graph, exactly as runtime-mode.ts builds it
@@ -243,10 +254,19 @@ async function main() {
 
   // ---- Summary ------------------------------------------------------------------
   console.log(`\n=== ${passCount} passed, ${failCount} failed ===`);
-  if (failCount > 0) process.exit(1);
+  return { passCount, failCount, results };
 }
 
-main().catch((err) => {
-  console.error('Verification script crashed:', err);
-  process.exit(1);
-});
+// Run directly (`ts-node scripts/verify-X.ts`, or the matching `npm run
+// verify:*` script): behaves EXACTLY as before this refactor -- same
+// console output, same process exit code. Imported from a test file
+// instead (see tests/*.test.ts): main() just returns the outcome, so it
+// never calls process.exit and can be awaited inside `beforeAll`.
+if (require.main === module) {
+  main()
+    .then(({ failCount }) => process.exit(failCount > 0 ? 1 : 0))
+    .catch((err) => {
+      console.error('Verification script crashed:', err);
+      process.exit(1);
+    });
+}
