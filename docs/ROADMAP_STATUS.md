@@ -1,17 +1,21 @@
 # JARVIS AIOS — Roadmap Status
 
-**As of:** the "add Jest + CI, make scripts/verify-*.ts real automated
-tests" commit (on top of "wire capability and context engines into live
-commander", on top of `0e82f5f`; tag `mcp-foundation-v1` at `c81f888`,
-frozen and untouched).
+**As of:** the "add a minimal Verification layer: real postcondition
+checks" commit (on top of "add Jest + CI", on top of "wire capability and
+context engines into live commander", on top of `0e82f5f`; tag
+`mcp-foundation-v1` at `c81f888`, frozen and untouched).
 **Method:** every claim below was re-verified against the actual compiled
-code — a fresh compile and all seven `verify:*` suites were re-executed
-from scratch, and the real wiring in `lib/server/jarvis-context.ts` and
-`app/api/objectives/route.ts` was exercised through the real route handlers.
-Two findings from the previous revision of this document are now
-**resolved**: the capability/context layer was dormant in production
-(fixed, see below), and automated testing was manual-scripts-only (fixed,
-see below).
+code — a fresh compile and all eight `verify:*` suites were re-executed
+from scratch, and the real wiring in `lib/server/jarvis-context.ts`,
+`app/api/objectives/route.ts`, and (this pass) `lib/agents/runtime.ts` /
+`lib/agents/llm-runtime.ts` was exercised directly. Three findings from
+earlier revisions of this document are now **resolved**: the
+capability/context layer was dormant in production (fixed), automated
+testing was manual-scripts-only (fixed), and — discovered while
+investigating this pass, not carried over from before — **the previous
+"Verification Layer: 0%" claim was wrong** (corrected below: a real,
+always-on verification step already existed; what was actually missing,
+and is now added, was a postcondition-check extension point for it).
 
 ## Verification snapshot (re-run this pass)
 
@@ -24,7 +28,8 @@ see below).
 | `verify:context` | 10 | 10 passed, 0 failed |
 | `verify:ranking` | 10 | 10 passed, 0 failed |
 | `verify:live-capabilities` | 37 | 37 passed, 0 failed |
-| **Total** | **155** | **155 passed, 0 failed** (118 prior + 37 live-path) |
+| `verify:postcondition-checks` (new) | 10 | 10 passed, 0 failed |
+| **Total** | **165** | **165 passed, 0 failed** (155 prior + 10 postcondition) |
 
 Every `verify:*` script above is now ALSO run through a real test framework
 (`tests/*.test.ts`, one Jest file per suite — see "Resolved: automated
@@ -98,7 +103,9 @@ result:
              Governance
                     │
                     ▼
-              Verification        <- NOT built at all
+              Verification        <- baseline existed already; now has a
+                                      real (if small) postcondition-check
+                                      extension point too, see below
                     │
                     ▼
                   Audit            <- strong, extended
@@ -186,6 +193,73 @@ identical 155/155 before and after) and that the Jest wrapper files' logic
 is sound (via the shim + mutation check above). Confirming against real
 Jest and a real CI run is the natural next step on a networked machine.
 
+## Resolved (and corrected): a minimal Verification layer
+
+**The previous revision of this document was wrong to say "Verification
+Layer: 0%."** Investigating this pass turned up `lib/agents/verify.ts`
+(`verifyToolCallResult`), already called by both `MockAgentRuntime.verify()`
+and `LLMAgentRuntime.verify()` on every single task via
+`lib/orchestration/commander.ts`'s execution loop — a real, always-on
+verification step, not a 0%/unbuilt one. Its own header comment even
+named exactly what was missing: *"A real verifier would run domain-specific
+checks (spec §24 — tests, duplicate checks, etc.)."* That's what this pass
+adds — correcting the roadmap's prior claim, not building from nothing.
+
+What existed before this pass (unchanged, still true): the baseline check
+is **transport-level only** — did a tool call error, or is it legitimately
+waiting on a human. A `workspace.create_file` call that returned success
+was marked "passed" whether or not a file actually exists afterward.
+
+What's new: `POSTCONDITION_CHECKS` in `lib/agents/verify.ts` — a small map,
+keyed by tool slug, of real, read-only checks that confirm a call's claimed
+effect actually happened, reusing the existing `VerificationCheck`/
+`VerificationResult` types (no new, second verification system). Same
+honesty discipline as `lib/context/seed.ts`'s one real resolver: a tool
+slug gets an entry only when a genuine, read-only way to confirm its
+outcome exists — no invented checks for things this codebase has no real
+way to observe (there is still no real "did the deployment actually go
+live" check, for exactly the same reason `engineering.deploy`'s context
+stays unresolvable). At v1: `workspace.create_file` and
+`workspace.update_file`, confirmed via the already-existing, read-only
+`workspace.get_file_metadata`.
+
+A hard safety guard, enforced at call time rather than assumed: a
+postcondition check refuses to run against anything but an
+`executionSemantics: 'read_only'` tool, so verification itself can never
+cause a side effect — even a deliberately misconfigured checker pointed at
+a side-effecting tool is refused rather than silently executed (proven in
+`verify-postcondition-checks.ts`, check 8).
+
+`verifyToolCallResult(result, registry?)` — `registry` is a new, optional
+second parameter; omitting it (as both runtime call sites did before this
+pass) skips postcondition checks entirely, unchanged from before. Both
+`MockAgentRuntime.verify()` and `LLMAgentRuntime.verify()` now pass
+`this.deps.registry`, so the feature is live for every task, not opt-in
+per caller — the opt-in is at the `POSTCONDITION_CHECKS` map, not the call
+site, same shape as "a tool slug with no entry behaves as before."
+
+Verified by `scripts/verify-postcondition-checks.ts` (**10/10**), including
+the actual core claim proven both ways: a file that genuinely exists makes
+the check pass, and — the important direction — a tool call that *claims*
+success for a file that was never actually created makes the baseline
+check pass but the postcondition check correctly fail, so the overall
+result fails. This was mutation-checked: a first, too-narrow mutation
+(forcing only the success-path return to `passed: true`) was *not* caught,
+because the real missing-file case actually goes through a different code
+path (`workspace.get_file_metadata` throws `ENOENT` rather than returning
+`{success:false}`) — a genuinely useful finding, since it means the first
+version of this test would have missed a regression in that path. A
+second, complete mutation (forcing both the success and the catch path to
+always report `passed: true`) *was* caught correctly, pinpointing the
+exact check, then reverted. Check 9 proves the end-to-end wiring through
+the real `MockAgentRuntime.run()` → `.verify()`.
+
+```
+npm run verify:postcondition-checks
+```
+
+Expected: 10 passed, 0 failed.
+
 ## A real LLM path exists (correcting an assumption)
 
 Worth stating plainly since it's easy to assume otherwise given how much
@@ -221,13 +295,13 @@ completeness estimates. Updated here with what's actually changed and why:
 | Capability System (original — `AgentCapabilityProfile`) | ~40% | ~40% | Untouched this engagement; still the pre-existing role-design system, unrelated to the new registry above. |
 | Context System | ~25% | ~40%, **live** | Real mechanism (`ContextRegistry`, resolver pattern), but only ONE real resolver (`'project'`) — everything else `requiredContext` names is genuinely unresolvable today, by honest design, not oversight. Now live in the Commander path. |
 | Workflow Engine | n/a | 0% | `providerType: 'workflow'` is modeled in types so gap reasons can name it, but nothing can ever be assigned as a workflow — no engine exists. |
-| Verification Layer | n/a | 0% | `CapabilityDefinition.verification` is a purely informational hint. No layer checks that a capability's declared postconditions actually held after execution. |
+| Verification Layer | n/a (prior doc said 0%, which was **wrong** — see "Resolved" above) | ~35% | A real, always-on baseline (transport-level: did the call error) already existed in `lib/agents/verify.ts` and was already wired into both runtimes via Commander. Now also has real, read-only postcondition checks for 2 tool slugs (`workspace.create_file`/`update_file`). `CapabilityDefinition.verification` hints (e.g. `deployment.status`) are still purely informational — nothing connects a capability's hint strings to `POSTCONDITION_CHECKS` yet; the two are parallel, not joined. |
 | Experience/Learning | ~15% | ~15% | Untouched this engagement. |
 | Self-Improvement | conceptual | conceptual | Untouched, as instructed at the start ("should not be started yet"). |
 
 ## Track record of this engagement (for calibration)
 
-Six real, verified bugs/gaps were found and fixed along the way — not
+Eight real, verified bugs/gaps were found and fixed along the way — not
 just features added:
 1. MCP server-reported metadata was trusted directly for
    risk/policy fields (security boundary gap).
@@ -248,6 +322,17 @@ just features added:
 7. (Minor, process-only) A commit message — never any code or doc file —
    was briefly garbled by unescaped backticks being interpreted by the
    shell; caught and fixed via `git commit --amend`.
+8. **This document's own prior claim that the Verification layer was "0%,
+   nothing built" was wrong.** A real, always-on baseline verification
+   step already existed and was already wired into both runtimes — what
+   was actually missing (a postcondition-check extension point) is now
+   built. Caught by reading the actual code before writing new code,
+   exactly the discipline this whole track record is an argument for.
+   Also worth noting in the same spirit: the first version of the new
+   postcondition-check test used a mutation that wasn't thorough enough to
+   actually exercise the real failure code path (`ENOENT` thrown, not
+   returned) — caught by mutation-testing the test itself, not just
+   writing it and trusting it.
 
 ## Recommended next steps, in priority order
 
@@ -261,8 +346,13 @@ just features added:
 3. **Confirm `verify:live-capabilities` against real `next`** on an
    installed checkout (it ran here against a `next/server` stub) — CI
    (once confirmed) will do this on every push automatically.
-4. **A minimal Verification layer.** Still `execute -> audit` with nothing
-   checking that a capability's declared outcome actually held.
+4. ~~A minimal Verification layer~~ — **done** (see "Resolved (and
+   corrected)" above), scoped to exactly 2 tool slugs. Natural follow-ups,
+   not done here: more postcondition checks as more tools get a genuine
+   read-only way to confirm their effect; and actually joining
+   `CapabilityDefinition.verification` hint strings to
+   `POSTCONDITION_CHECKS` (today they're parallel, not connected — a
+   capability's hint is still just documentation).
 5. **A first real Workflow provider**, even a trivial fixed sequence of two
    existing capabilities, to prove `providerType: 'workflow'` end to end.
 6. **More real context resolvers**, as real data sources come online (e.g. a

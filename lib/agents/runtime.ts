@@ -214,10 +214,12 @@ export class MockAgentRuntime implements AgentRuntime {
   }
 
   async verify(result: TaskResult): Promise<VerificationResult> {
-    // Minimal verification: did every tool call either complete or is it
-    // legitimately waiting on a human? A real verifier would run
-    // domain-specific checks (spec §24 — tests, duplicate checks, etc.).
-    return verifyToolCallResult(result);
+    // Baseline: did every tool call either complete or is it legitimately
+    // waiting on a human? Plus real, read-only postcondition checks for
+    // any tool slug POSTCONDITION_CHECKS (lib/agents/verify.ts) covers —
+    // e.g. a workspace.create_file call is also confirmed to have actually
+    // produced a file, not just returned success.
+    return verifyToolCallResult(result, this.deps.registry);
   }
 
   private async executeTool(

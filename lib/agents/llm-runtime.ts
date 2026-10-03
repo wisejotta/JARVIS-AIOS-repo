@@ -399,7 +399,10 @@ export class LLMAgentRuntime implements AgentRuntime {
   }
 
   async verify(result: TaskResult): Promise<VerificationResult> {
-    return verifyToolCallResult(result);
+    // Baseline completed/approval_required check, plus real read-only
+    // postcondition checks for any tool slug POSTCONDITION_CHECKS
+    // (lib/agents/verify.ts) covers.
+    return verifyToolCallResult(result, this.deps.registry);
   }
 
   /** Executes a tool, retrying only when the failure is classified as
