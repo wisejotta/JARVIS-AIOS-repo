@@ -37,6 +37,7 @@ npm install
 | `npm run verify:ranking` | Candidate ranking suite, standalone |
 | `npm run verify:live-capabilities` | Live `POST /api/objectives` capability/context path suite, standalone |
 | `npm run verify:postcondition-checks` | Minimal Verification-layer suite (real postcondition checks), standalone |
+| `npm run verify:workflow` | First real Workflow provider suite (`lib/workflows`), standalone |
 
 Each `verify:*` script is still a normal, directly runnable CLI script
 (`ts-node scripts/verify-X.ts`) with its own console output and process

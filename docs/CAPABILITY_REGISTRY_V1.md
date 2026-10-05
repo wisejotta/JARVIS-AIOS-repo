@@ -18,8 +18,8 @@ Today the dispatch shape is: pick an agent -> agent's allowed tools decide
 what it can do. The Capability Registry sits in front of that as a
 planning/selection layer: decompose what a request actually needs done
 into discrete capabilities, find every provider (native tool, MCP tool,
-specialist agent, or — not implemented yet — workflow) that could satisfy
-each one, and surface exactly what's missing when nothing can. It does not
+specialist agent, or workflow — see "Workflow Provider" below) that could
+satisfy each one, and surface exactly what's missing when nothing can. It does not
 replace or bypass the existing runtime; a `CapabilityAssignment` is only
 ever a pointer (`providerType` + `providerRef` — a `ToolDefinition.slug` or
 an `AgentDefinition.slug`). The actual call still goes through
@@ -240,9 +240,11 @@ accident of iteration order, not a real decision); it ranks them first:
    boundary `lib/mcp/policy.ts` manages (fine once resolved, but a
    first-party tool needs no such boundary at all); a specialist costs an
    entire additional agent planning/execution cycle rather than one direct
-   tool call. `workflow` ranks last because it can never actually be
-   available yet (see `lib/capabilities/matcher.ts`) — asserted for when a
-   workflow engine exists, not exercised today.
+   tool call. `workflow` ranks last because, even now that it's real (see
+   "Workflow Provider" below), a multi-step sequence still costs more than
+   a single direct call when a single-step alternative exists —
+   `scripts/verify-workflow.ts` proves a native tool is still chosen over
+   an available workflow candidate for the same capability.
 2. Among specialists specifically, higher declared `proficiency`
    (`CapabilityProviderCandidate.proficiency`, now populated by the
    matcher) wins.
@@ -354,11 +356,65 @@ npm run verify:live-capabilities
 
 Needs `npm install` (the route imports `next/server`).
 
-## What this is still NOT
+## Workflow Provider
 
-- **No workflow engine.** `providerType: 'workflow'` is modeled in the
-  type system so `CapabilityGapReason` can name `missing_workflow`
-  meaningfully, but no workflow can ever actually be assigned yet.
+`lib/workflows/{types,registry,runner}.ts` — `providerType: 'workflow'` has
+been in the type system since the first version of this document, always
+reported unavailable by the matcher ("not implemented yet"). It's real
+now, deliberately minimal: a `WorkflowDefinition` is a named, reusable
+version of something that already existed ad hoc —
+`MockAgentRuntimeDeps.toolPlan` (`lib/agents/runtime.ts`), "tool slugs to
+call for this task, in order." Running one
+(`runWorkflow(workflow, deps, input)`) is NOT a new execution engine: it
+builds a `MockAgentRuntime` with the workflow's steps as its `toolPlan` and
+calls `.run()` — every step still goes through the real, unchanged
+`ApprovalEngine`/tool registry/audit path.
+
+`CapabilityMatcher` takes an optional third constructor argument,
+`WorkflowRegistry` — omitted, every `'workflow'` mapping stays unavailable
+exactly as before this existed. Supplied, a workflow candidate is available
+iff **every step's tool** passes the same availability check a direct
+`native_tool`/`mcp` mapping gets (registered, non-empty `allowedAgents`) —
+one unavailable step makes the whole workflow unavailable; there's no
+partial credit. `CapabilityGapDetector` needed no changes at all to make
+this work — it already treated "available" generically across provider
+types, which is itself a small, genuine validation of the original design.
+
+Honest limitation, not fixed here: a step's `input` is **static** — fixed
+at definition time, never derived from an earlier step's output, and nothing
+halts the sequence early if one step fails or needs approval (it keeps
+going to the next step regardless, which is `MockAgentRuntime`'s existing,
+unchanged behavior, reused as-is rather than extended). Real step-to-step
+data flow and control flow are separate, larger work.
+
+No workflow is registered in `lib/capabilities/seed.ts` — same restraint as
+every other "first real" piece here: prove the mechanism via dedicated,
+test-only fixtures (`scripts/verify-workflow.ts`'s
+`workflow.create_and_confirm_file`, a genuine 2-step `workspace.create_file`
+→ `workspace.get_file_metadata` sequence) rather than expand the production
+taxonomy speculatively.
+
+Verified by `scripts/verify-workflow.ts` (**13/13**): registry bookkeeping;
+the no-`WorkflowRegistry` backward-compatible path; an unknown workflow id;
+the core claim both ways (every step available → the workflow is available;
+one unavailable step → the whole workflow is unavailable, naming which
+step); `CapabilityGapDetector` genuinely assigning a workflow for the first
+time, never as a gap; proof that matching/planning executes nothing (the
+workflow's output file does not exist on disk until `runWorkflow()` is
+explicitly called); ranking still preferring an available native tool over
+an available workflow; and real end-to-end execution — `runWorkflow()`
+actually runs both steps through `MockAgentRuntime`, the file genuinely
+exists afterward, and real audit events were logged. Mutation-checked: a
+mutation that made the matcher ignore per-step failures was caught
+correctly (pinpointing the exact check), then reverted.
+
+```
+npm run verify:workflow
+```
+
+Expected: 13 passed, 0 failed.
+
+## What this is still NOT
 - **`verification` / `prerequisites` are still informational only.**
   `requiredContext` is now enforced (see Context Engine above);
   `verification` hints and `prerequisites` sequencing are not — no
@@ -393,9 +449,12 @@ npm run verify:capability-classifier
 npm run verify:context
 npm run verify:ranking
 npm run verify:live-capabilities
+npm run verify:postcondition-checks
+npm run verify:workflow
 ```
 
 Current expected totals: mcp 35, capabilities 17, commander-capabilities 28,
-capability-classifier 18, context 10, ranking 10, live-capabilities 37 =
-**155 checks, 0 failed** (118 pre-existing + 37 live-path). No `build` or
-`test` npm script is defined in `package.json`.
+capability-classifier 18, context 10, ranking 10, live-capabilities 37,
+postcondition-checks 10, workflow 13 = **178 checks, 0 failed**. See
+`docs/ROADMAP_STATUS.md` for the full, re-verified breakdown and the
+honest caveats around running these in a sandboxed, no-network environment.

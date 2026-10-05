@@ -1,21 +1,19 @@
 # JARVIS AIOS — Roadmap Status
 
-**As of:** the "add a minimal Verification layer: real postcondition
-checks" commit (on top of "add Jest + CI", on top of "wire capability and
-context engines into live commander", on top of `0e82f5f`; tag
-`mcp-foundation-v1` at `c81f888`, frozen and untouched).
+**As of:** the "add a first real Workflow provider" commit (on top of "add
+a minimal Verification layer", on top of "add Jest + CI", on top of "wire
+capability and context engines into live commander", on top of `0e82f5f`;
+tag `mcp-foundation-v1` at `c81f888`, frozen and untouched).
 **Method:** every claim below was re-verified against the actual compiled
-code — a fresh compile and all eight `verify:*` suites were re-executed
+code — a fresh compile and all nine `verify:*` suites were re-executed
 from scratch, and the real wiring in `lib/server/jarvis-context.ts`,
-`app/api/objectives/route.ts`, and (this pass) `lib/agents/runtime.ts` /
-`lib/agents/llm-runtime.ts` was exercised directly. Three findings from
-earlier revisions of this document are now **resolved**: the
-capability/context layer was dormant in production (fixed), automated
-testing was manual-scripts-only (fixed), and — discovered while
-investigating this pass, not carried over from before — **the previous
-"Verification Layer: 0%" claim was wrong** (corrected below: a real,
-always-on verification step already existed; what was actually missing,
-and is now added, was a postcondition-check extension point for it).
+`app/api/objectives/route.ts`, `lib/agents/runtime.ts` /
+`lib/agents/llm-runtime.ts`, and (this pass) `lib/capabilities/matcher.ts`
+was exercised directly. Four findings from earlier revisions of this
+document are now **resolved**: the capability/context layer was dormant in
+production (fixed), automated testing was manual-scripts-only (fixed), the
+previous "Verification Layer: 0%" claim was wrong (corrected), and
+`providerType: 'workflow'` was always unavailable (now real — see below).
 
 ## Verification snapshot (re-run this pass)
 
@@ -28,8 +26,9 @@ and is now added, was a postcondition-check extension point for it).
 | `verify:context` | 10 | 10 passed, 0 failed |
 | `verify:ranking` | 10 | 10 passed, 0 failed |
 | `verify:live-capabilities` | 37 | 37 passed, 0 failed |
-| `verify:postcondition-checks` (new) | 10 | 10 passed, 0 failed |
-| **Total** | **165** | **165 passed, 0 failed** (155 prior + 10 postcondition) |
+| `verify:postcondition-checks` | 10 | 10 passed, 0 failed |
+| `verify:workflow` (new) | 13 | 13 passed, 0 failed |
+| **Total** | **178** | **178 passed, 0 failed** (165 prior + 13 workflow) |
 
 Every `verify:*` script above is now ALSO run through a real test framework
 (`tests/*.test.ts`, one Jest file per suite — see "Resolved: automated
@@ -97,7 +96,9 @@ result:
        ▼            ▼            ▼
      Native        MCP        Workflows
        │            │            │
-       │      (frozen v1)   NOT built at all
+       │      (frozen v1)   real as of this pass (minimal:
+       │                     static steps, no step-to-step
+       │                     data/control flow — see below)
        └────────────┼────────────┘
                     ▼
              Governance
@@ -260,6 +261,58 @@ npm run verify:postcondition-checks
 
 Expected: 10 passed, 0 failed.
 
+## Resolved: a first real Workflow provider
+
+`providerType: 'workflow'` had been in the type system since the
+Capability Registry's first commit, always reported unavailable by
+`CapabilityMatcher` ("not implemented yet"). `lib/workflows/
+{types,registry,runner}.ts` (new) makes it real, deliberately minimally —
+same restraint as the Context Engine's one resolver and the Verification
+layer's two postcondition checks.
+
+A `WorkflowDefinition` is a named, reusable version of something that
+already existed ad hoc: `MockAgentRuntimeDeps.toolPlan` — an ordered list
+of `{toolSlug, input}` steps. Running one (`runWorkflow`) builds a
+`MockAgentRuntime` with the workflow's steps as its `toolPlan` and calls
+`.run()` — **not a new execution engine**; every step still goes through
+the real, unchanged `ApprovalEngine`/tool registry/audit path.
+`CapabilityMatcher` takes an optional third constructor argument
+(`WorkflowRegistry`); omitted, a `'workflow'` mapping stays unavailable
+exactly as before this existed. Supplied, a workflow is available iff
+*every* step's tool passes the same availability check a direct
+`native_tool`/`mcp` mapping already gets — one unavailable step makes the
+whole workflow unavailable. Notably, `CapabilityGapDetector` needed **zero
+changes** to correctly assign an available workflow — it already treated
+provider availability generically across types, a small, genuine
+validation that the original design held up.
+
+Honest limitation, left alone rather than half-fixed: a step's input is
+static (no step-to-step data flow), and nothing halts the sequence early
+if a step fails or needs approval (`MockAgentRuntime`'s existing,
+unchanged behavior, reused as-is). No workflow is registered in the
+production `lib/capabilities/seed.ts` — proven instead via dedicated,
+test-only fixtures, same restraint as the live-path and ranking suites
+used for their respective concerns.
+
+Verified by `scripts/verify-workflow.ts` (**13/13**): registry bookkeeping;
+the no-`WorkflowRegistry` backward-compatible path; an unknown workflow id;
+the core claim both ways (every step available -> available; one
+unavailable step -> unavailable, naming which); `CapabilityGapDetector`
+genuinely assigning a workflow rather than gapping it, for the first time
+ever; proof that planning executes nothing (the workflow's output file
+does not exist on disk until `runWorkflow()` is explicitly called);
+ranking still preferring an available native tool over an available
+workflow; and real end-to-end execution producing a real file with real
+audit events. Mutation-checked: a mutation making the matcher ignore
+per-step failures was caught correctly, pinpointing the exact check, then
+reverted.
+
+```
+npm run verify:workflow
+```
+
+Expected: 13 passed, 0 failed.
+
 ## A real LLM path exists (correcting an assumption)
 
 Worth stating plainly since it's easy to assume otherwise given how much
@@ -294,7 +347,7 @@ completeness estimates. Updated here with what's actually changed and why:
 | Capability System (new) | n/a | ~80%, **live** | `lib/capabilities/*`: registry, matcher, gap detector, classifier, ranking — a small (10-capability), honest, fully-tested v1, now wired into the real Commander via `getJarvisContext()` and reachable through `POST /api/objectives`. |
 | Capability System (original — `AgentCapabilityProfile`) | ~40% | ~40% | Untouched this engagement; still the pre-existing role-design system, unrelated to the new registry above. |
 | Context System | ~25% | ~40%, **live** | Real mechanism (`ContextRegistry`, resolver pattern), but only ONE real resolver (`'project'`) — everything else `requiredContext` names is genuinely unresolvable today, by honest design, not oversight. Now live in the Commander path. |
-| Workflow Engine | n/a | 0% | `providerType: 'workflow'` is modeled in types so gap reasons can name it, but nothing can ever be assigned as a workflow — no engine exists. |
+| Workflow Provider | n/a | ~40% | `lib/workflows/` is real: a workflow can be matched, assigned by the Gap Detector, ranked, and actually executed (via `MockAgentRuntime`, not a new engine). Deliberately minimal — static step inputs only, no step-to-step data/control flow, nothing registered in the production taxonomy yet. |
 | Verification Layer | n/a (prior doc said 0%, which was **wrong** — see "Resolved" above) | ~35% | A real, always-on baseline (transport-level: did the call error) already existed in `lib/agents/verify.ts` and was already wired into both runtimes via Commander. Now also has real, read-only postcondition checks for 2 tool slugs (`workspace.create_file`/`update_file`). `CapabilityDefinition.verification` hints (e.g. `deployment.status`) are still purely informational — nothing connects a capability's hint strings to `POSTCONDITION_CHECKS` yet; the two are parallel, not joined. |
 | Experience/Learning | ~15% | ~15% | Untouched this engagement. |
 | Self-Improvement | conceptual | conceptual | Untouched, as instructed at the start ("should not be started yet"). |
@@ -302,7 +355,8 @@ completeness estimates. Updated here with what's actually changed and why:
 ## Track record of this engagement (for calibration)
 
 Eight real, verified bugs/gaps were found and fixed along the way — not
-just features added:
+just features added (plus one genuine positive finding, item 9, included
+for completeness):
 1. MCP server-reported metadata was trusted directly for
    risk/policy fields (security boundary gap).
 2. `requiresApproval` existed in two places that could silently diverge.
@@ -333,6 +387,11 @@ just features added:
    actually exercise the real failure code path (`ENOENT` thrown, not
    returned) — caught by mutation-testing the test itself, not just
    writing it and trusting it.
+9. `CapabilityGapDetector` needed zero changes to correctly handle a real,
+   available `'workflow'` candidate — not a gap found and fixed, but worth
+   recording as a genuine positive data point: the original design's
+   "treat provider availability generically across types" choice held up
+   under a provider type it had never actually seen become available.
 
 ## Recommended next steps, in priority order
 
@@ -347,15 +406,19 @@ just features added:
    installed checkout (it ran here against a `next/server` stub) — CI
    (once confirmed) will do this on every push automatically.
 4. ~~A minimal Verification layer~~ — **done** (see "Resolved (and
-   corrected)" above), scoped to exactly 2 tool slugs. Natural follow-ups,
-   not done here: more postcondition checks as more tools get a genuine
-   read-only way to confirm their effect; and actually joining
-   `CapabilityDefinition.verification` hint strings to
-   `POSTCONDITION_CHECKS` (today they're parallel, not connected — a
-   capability's hint is still just documentation).
-5. **A first real Workflow provider**, even a trivial fixed sequence of two
-   existing capabilities, to prove `providerType: 'workflow'` end to end.
+   corrected)" above), scoped to exactly 2 tool slugs. Follow-ups: item 8
+   below.
+5. ~~A first real Workflow provider~~ — **done** (see "Resolved: a first
+   real Workflow provider" above). Natural follow-ups, not done here:
+   step-to-step data flow between steps; halting a workflow early on a
+   failed/approval-required step instead of continuing regardless; and
+   registering a real workflow in the production `lib/capabilities/
+   seed.ts` once there's an actual multi-step capability worth one.
 6. **More real context resolvers**, as real data sources come online (e.g. a
    per-project deployment settings store) — until then `engineering.deploy`
    stays a `missing_context` gap by design.
 7. **Expand the 10-capability taxonomy** only as real usage demands it.
+8. **More postcondition checks**, as more tools get a genuine read-only way
+   to confirm their effect, and actually joining
+   `CapabilityDefinition.verification` hint strings to
+   `POSTCONDITION_CHECKS` (today they're parallel, not connected).

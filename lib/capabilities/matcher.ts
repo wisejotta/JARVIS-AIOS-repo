@@ -12,14 +12,39 @@
 // ============================================================================
 
 import type { InMemoryToolRegistry } from '../tools/registry';
+import type { WorkflowRegistry } from '../workflows/registry';
 import { CapabilityRegistry } from './registry';
 import { meetsCapabilityLevel, type CapabilityMatch, type CapabilityProviderCandidate } from './types';
 
 export class CapabilityMatcher {
   constructor(
     private registry: CapabilityRegistry,
-    private toolRegistry: InMemoryToolRegistry
+    private toolRegistry: InMemoryToolRegistry,
+    /** Optional — omitting it means every 'workflow' mapping is reported
+     * unavailable ("not implemented yet"), exactly the behavior before
+     * lib/workflows existed. Same opt-in pattern as everywhere else in
+     * this layer (CapabilityGapDetector's ContextRegistry, Commander's
+     * capabilityRegistry/contextRegistry). */
+    private workflowRegistry?: WorkflowRegistry
   ) {}
+
+  /** True iff `slug` is registered AND has at least one allowed agent —
+   * the same availability test for a single tool, used both for a direct
+   * native_tool/mcp mapping and for each step of a 'workflow' mapping. */
+  private isToolAvailable(slug: string): { available: boolean; reason?: string } {
+    const tool = this.toolRegistry.get(slug);
+    if (!tool) {
+      return { available: false, reason: `Tool "${slug}" is not registered in the tool registry.` };
+    }
+    if (tool.allowedAgents.length === 0) {
+      // Exactly the state an MCP tool is in under the fail-closed default
+      // (lib/mcp/policy.ts) — registered, but nobody may call it. A
+      // native tool with an empty allowedAgents would mean the same
+      // thing: visible, not usable by anyone yet.
+      return { available: false, reason: `Tool "${slug}" is registered but has no allowed agents (e.g. an MCP tool still on the fail-closed default policy).` };
+    }
+    return { available: true };
+  }
 
   match(capabilityId: string): CapabilityMatch {
     const def = this.registry.getDefinition(capabilityId);
@@ -27,28 +52,8 @@ export class CapabilityMatcher {
 
     const candidates: CapabilityProviderCandidate[] = mappings.map((mapping) => {
       if (mapping.providerType === 'native_tool' || mapping.providerType === 'mcp') {
-        const tool = this.toolRegistry.get(mapping.providerRef);
-        if (!tool) {
-          return {
-            providerType: mapping.providerType,
-            providerRef: mapping.providerRef,
-            available: false,
-            reason: `Tool "${mapping.providerRef}" is not registered in the tool registry.`,
-          };
-        }
-        if (tool.allowedAgents.length === 0) {
-          // Exactly the state an MCP tool is in under the fail-closed
-          // default (lib/mcp/policy.ts) — registered, but nobody may call
-          // it. A native tool with an empty allowedAgents would mean the
-          // same thing: visible, not usable by anyone yet.
-          return {
-            providerType: mapping.providerType,
-            providerRef: mapping.providerRef,
-            available: false,
-            reason: `Tool "${mapping.providerRef}" is registered but has no allowed agents (e.g. an MCP tool still on the fail-closed default policy).`,
-          };
-        }
-        return { providerType: mapping.providerType, providerRef: mapping.providerRef, available: true };
+        const check = this.isToolAvailable(mapping.providerRef);
+        return { providerType: mapping.providerType, providerRef: mapping.providerRef, ...check };
       }
 
       if (mapping.providerType === 'specialist') {
@@ -80,13 +85,40 @@ export class CapabilityMatcher {
         return { providerType: 'specialist', providerRef: mapping.providerRef, available: true, proficiency: agentProficiency.proficiency };
       }
 
-      // 'workflow' — modeled in the type system, not implemented yet.
-      return {
-        providerType: 'workflow',
-        providerRef: mapping.providerRef,
-        available: false,
-        reason: 'Workflow providers are not implemented yet.',
-      };
+      // 'workflow' — real as of lib/workflows (see its header comment),
+      // but still absent entirely when no WorkflowRegistry was supplied.
+      if (!this.workflowRegistry) {
+        return {
+          providerType: 'workflow',
+          providerRef: mapping.providerRef,
+          available: false,
+          reason: 'No WorkflowRegistry was supplied to this CapabilityMatcher.',
+        };
+      }
+      const workflow = this.workflowRegistry.get(mapping.providerRef);
+      if (!workflow) {
+        return {
+          providerType: 'workflow',
+          providerRef: mapping.providerRef,
+          available: false,
+          reason: `Workflow "${mapping.providerRef}" is not registered in the workflow registry.`,
+        };
+      }
+      // Available iff every step's tool is itself available right now —
+      // same per-tool check a direct native_tool/mcp mapping gets, applied
+      // to each step. One unavailable step makes the whole workflow
+      // unavailable; there's no partial-workflow candidate.
+      const stepChecks = workflow.steps.map((s) => ({ slug: s.toolSlug, ...this.isToolAvailable(s.toolSlug) }));
+      const unavailableStep = stepChecks.find((s) => !s.available);
+      if (unavailableStep) {
+        return {
+          providerType: 'workflow',
+          providerRef: mapping.providerRef,
+          available: false,
+          reason: `Workflow step "${unavailableStep.slug}" is unavailable: ${unavailableStep.reason}`,
+        };
+      }
+      return { providerType: 'workflow', providerRef: mapping.providerRef, available: true };
     });
 
     return { capabilityId, candidates, covered: candidates.some((c) => c.available) };
