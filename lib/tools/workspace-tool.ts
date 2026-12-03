@@ -20,7 +20,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ToolDefinition, ToolExecutionResult } from '../types';
-import { getWorkspaceRoot, resolveWorkspacePath, toWorkspaceRelative } from '../config/workspace-boundary';
+import { assertWorkspacePath, toWorkspaceRelative, validateWorkspaceName, WorkspaceAccessDeniedError } from '../config/workspace-boundary';
 
 const IGNORED_DIR_NAMES = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.turbo', 'coverage']);
 const MAX_READ_BYTES = 200_000; // guard against accidentally reading huge/binary files whole
@@ -43,10 +43,12 @@ async function walk(
   depth = 0
 ): Promise<{ path: string; type: 'file' | 'directory' }[]> {
   if (depth > maxDepth) return [];
+  await assertWorkspacePath(toWorkspaceRelative(absDir));
   const entries = await fs.readdir(absDir, { withFileTypes: true });
   const results: { path: string; type: 'file' | 'directory' }[] = [];
   for (const entry of entries) {
     if (IGNORED_DIR_NAMES.has(entry.name)) continue;
+    if (entry.isSymbolicLink()) continue;
     const abs = path.join(absDir, entry.name);
     const rel = toWorkspaceRelative(abs);
     if (entry.isDirectory()) {
@@ -76,7 +78,7 @@ const listDirectoryTool: ToolDefinition = {
   inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   execute: async (input) => {
     const { path: relPath } = input as { path: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const entries = await fs.readdir(abs, { withFileTypes: true });
     return ok({
       path: relPath,
@@ -103,7 +105,7 @@ const readFileTool: ToolDefinition = {
   inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   execute: async (input) => {
     const { path: relPath } = input as { path: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const stat = await fs.stat(abs);
     if (!stat.isFile()) throw new Error(`Not a file: ${relPath}`);
     const buffer = await fs.readFile(abs);
@@ -130,7 +132,7 @@ const searchFilesTool: ToolDefinition = {
   },
   execute: async (input) => {
     const { query, path: relPath = '.' } = input as { query: string; path?: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const all = await walk(abs, 12);
     const q = query.toLowerCase();
     const matches = all.filter((e) => e.type === 'file' && path.basename(e.path).toLowerCase().includes(q)).slice(0, 200);
@@ -159,13 +161,13 @@ const searchTextTool: ToolDefinition = {
       path?: string;
       maxResults?: number;
     };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const all = await walk(abs, 12);
     const results: { file: string; line: number; text: string }[] = [];
 
     for (const entry of all) {
       if (entry.type !== 'file' || results.length >= maxResults) continue;
-      const entryAbs = resolveWorkspacePath(entry.path);
+      const entryAbs = await assertWorkspacePath(entry.path);
       let stat;
       try {
         stat = await fs.stat(entryAbs);
@@ -207,7 +209,7 @@ const projectTreeTool: ToolDefinition = {
   },
   execute: async (input) => {
     const { path: relPath = '.', maxDepth = 3 } = input as { path?: string; maxDepth?: number };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const tree = await walk(abs, maxDepth);
     return ok({ path: relPath, maxDepth, entries: tree });
   },
@@ -226,12 +228,12 @@ const detectProjectTool: ToolDefinition = {
   inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
   execute: async (input) => {
     const { path: relPath = '.' } = input as { path?: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const found: { marker: string; type: string }[] = [];
     let packageJson: unknown;
 
     for (const marker of PROJECT_MARKERS) {
-      const markerAbs = path.join(abs, marker.file);
+      const markerAbs = await assertWorkspacePath(path.posix.join(relPath.replace(/\\/g, '/'), marker.file));
       try {
         await fs.access(markerAbs);
         found.push({ marker: marker.file, type: marker.type });
@@ -269,7 +271,7 @@ const getFileMetadataTool: ToolDefinition = {
   inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   execute: async (input) => {
     const { path: relPath } = input as { path: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const stat = await fs.stat(abs);
     return ok({
       path: relPath,
@@ -303,8 +305,9 @@ const createFileTool: ToolDefinition = {
   },
   execute: async (input) => {
     const { path: relPath, content } = input as { path: string; content: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath, true);
     await fs.mkdir(path.dirname(abs), { recursive: true });
+    await assertWorkspacePath(relPath, true);
     await fs.writeFile(abs, content, { flag: 'wx' }); // 'wx' = fail if it already exists
     return ok({ path: relPath, bytesWritten: Buffer.byteLength(content) });
   },
@@ -327,9 +330,10 @@ const updateFileTool: ToolDefinition = {
   },
   execute: async (input) => {
     const { path: relPath, content } = input as { path: string; content: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
     const stat = await fs.stat(abs).catch(() => undefined);
     if (!stat) throw new Error(`Cannot update — file does not exist: ${relPath}. Use workspace.create_file instead.`);
+    await assertWorkspacePath(relPath);
     await fs.writeFile(abs, content);
     return ok({ path: relPath, bytesWritten: Buffer.byteLength(content) });
   },
@@ -352,9 +356,15 @@ const moveFileTool: ToolDefinition = {
   },
   execute: async (input) => {
     const { from, to } = input as { from: string; to: string };
-    const absFrom = resolveWorkspacePath(from);
-    const absTo = resolveWorkspacePath(to);
+    const absFrom = await assertWorkspacePath(from);
+    const absTo = await assertWorkspacePath(to, true);
+    const workspaceRoot = await assertWorkspacePath('.');
+    if (absFrom === workspaceRoot || absTo === workspaceRoot) throw new WorkspaceAccessDeniedError(from, workspaceRoot);
+    const sourceStat = await fs.lstat(absFrom);
+    if (sourceStat.isDirectory() && absTo.startsWith(absFrom + path.sep)) throw new WorkspaceAccessDeniedError(to, workspaceRoot);
     await fs.mkdir(path.dirname(absTo), { recursive: true });
+    await assertWorkspacePath(from);
+    await assertWorkspacePath(to, true);
     await fs.rename(absFrom, absTo);
     return ok({ from, to });
   },
@@ -377,8 +387,14 @@ const renameFileTool: ToolDefinition = {
   },
   execute: async (input) => {
     const { path: relPath, newName } = input as { path: string; newName: string };
-    const absFrom = resolveWorkspacePath(relPath);
-    const absTo = path.join(path.dirname(absFrom), newName);
+    validateWorkspaceName(newName);
+    const absFrom = await assertWorkspacePath(relPath);
+    const workspaceRoot = await assertWorkspacePath('.');
+    if (absFrom === workspaceRoot) throw new WorkspaceAccessDeniedError(relPath, workspaceRoot);
+    const parentRel = path.posix.dirname(relPath.replace(/\\/g, '/'));
+    const destinationRel = path.posix.join(parentRel, newName);
+    const absTo = await assertWorkspacePath(destinationRel, true);
+    await assertWorkspacePath(relPath);
     await fs.rename(absFrom, absTo);
     return ok({ from: relPath, to: toWorkspaceRelative(absTo) });
   },
@@ -401,7 +417,8 @@ const deleteFileTool: ToolDefinition = {
   inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   execute: async (input) => {
     const { path: relPath } = input as { path: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
+    if (abs === await assertWorkspacePath('.')) throw new WorkspaceAccessDeniedError(relPath, abs);
     await fs.unlink(abs);
     return ok({ path: relPath, deleted: true });
   },
@@ -420,7 +437,8 @@ const deleteDirectoryTool: ToolDefinition = {
   inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
   execute: async (input) => {
     const { path: relPath } = input as { path: string };
-    const abs = resolveWorkspacePath(relPath);
+    const abs = await assertWorkspacePath(relPath);
+    if (abs === await assertWorkspacePath('.')) throw new WorkspaceAccessDeniedError(relPath, abs);
     await fs.rm(abs, { recursive: true, force: false });
     return ok({ path: relPath, deleted: true });
   },
@@ -438,11 +456,13 @@ const emptyTrashTool: ToolDefinition = {
   cacheable: false,
   inputSchema: { type: 'object', properties: {} },
   execute: async () => {
-    const root = getWorkspaceRoot();
-    const tempAbs = path.join(root, 'Temp');
+    const tempAbs = await assertWorkspacePath('Temp');
     const entries = await fs.readdir(tempAbs).catch(() => [] as string[]);
     for (const entry of entries) {
-      await fs.rm(path.join(tempAbs, entry), { recursive: true, force: true });
+      const rel = path.posix.join('Temp', entry);
+      const abs = await assertWorkspacePath(rel);
+      await assertWorkspacePath(rel);
+      await fs.rm(abs, { recursive: true, force: true });
     }
     return ok({ clearedCount: entries.length });
   },

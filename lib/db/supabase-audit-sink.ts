@@ -40,6 +40,6 @@ export class SupabaseAuditSink implements AuditSink {
 
     const { data, error } = await query;
     if (error) throw new Error(`list(audit_logs) failed: ${error.message}`);
-    return (data as AuditLogRow[]).map(auditFromRow);
+    return ((data ?? []) as AuditLogRow[]).map(auditFromRow);
   }
 }

@@ -25,18 +25,16 @@ export const DEFAULT_BUDGETS: Record<ReasoningLevel, ExecutionBudget> = {
 };
 
 export class BudgetTracker {
-  private usage: BudgetUsage = {
-    steps: 0,
-    toolCalls: 0,
-    modelCalls: 0,
-    wallTimeMs: 0,
-    tokens: 0,
-    costUsd: 0,
-    retries: 0,
-  };
+  private usage: BudgetUsage;
+  private readonly wallTimeOffsetMs: number;
   private readonly startedAt = Date.now();
 
-  constructor(private readonly budget: ExecutionBudget) {}
+  constructor(private readonly budget: ExecutionBudget, initialUsage?: BudgetUsage) {
+    this.wallTimeOffsetMs = initialUsage?.wallTimeMs ?? 0;
+    this.usage = initialUsage
+      ? { ...initialUsage, wallTimeMs: 0 }
+      : { steps: 0, toolCalls: 0, modelCalls: 0, wallTimeMs: 0, tokens: 0, costUsd: 0, retries: 0 };
+  }
 
   recordStep(): void {
     this.usage.steps += 1;
@@ -57,7 +55,7 @@ export class BudgetTracker {
   }
 
   getUsage(): BudgetUsage {
-    return { ...this.usage, wallTimeMs: Date.now() - this.startedAt };
+    return { ...this.usage, wallTimeMs: this.wallTimeOffsetMs + Date.now() - this.startedAt };
   }
 
   /** Call before doing the next unit of work (a model call, a tool call, a

@@ -8,11 +8,12 @@
 
 import { NextResponse } from 'next/server';
 import { AGENT_CAPABILITY_PROFILES } from '../../../lib/agents/capability-profiles';
-import { getJarvisContext, resolveOrganizationId } from '../../../lib/server/jarvis-context';
+import { getJarvisContext } from '../../../lib/server/jarvis-context';
+import { withRequestContext } from '../../../lib/server/request-context';
 
-export async function GET(request: Request) {
-  const organizationId = resolveOrganizationId(request);
+export const GET = withRequestContext(async (_request, { organizationId }) => {
   const context = getJarvisContext(organizationId);
+  const orgAutonomy = await context.controlSurface.getOrganizationAutonomy(organizationId) ?? context.orgAutonomy;
 
   const agents = await Promise.all(
     [...context.agents.values()].map(async (agent) => ({
@@ -33,11 +34,11 @@ export async function GET(request: Request) {
         requiresApproval: context.runtime.approvalEngine.requiresApproval({
           risk: t.risk,
           agentPolicy: agent.approvalPolicy,
-          orgAutonomy: context.orgAutonomy,
+          orgAutonomy,
         }),
       })),
     }))
   );
 
   return NextResponse.json({ agents, mode: context.runtime.mode });
-}
+});

@@ -64,6 +64,7 @@ export function buildAgentRuntimes(params: {
   approvalEngine: ApprovalEngine;
   audit: AuditLogger;
   orgAutonomy: AutonomyLevel;
+  getOrgAutonomy?: () => Promise<AutonomyLevel>;
   toolPlans?: AgentToolPlans; // per-agent MOCK tool plan; ignored in 'llm' reasoning mode
 }): Map<string, AgentRuntime> {
   const runtimes = new Map<string, AgentRuntime>();
@@ -76,6 +77,7 @@ export function buildAgentRuntimes(params: {
         approvalEngine: params.approvalEngine,
         audit: params.audit,
         orgAutonomy: params.orgAutonomy,
+        getOrgAutonomy: params.getOrgAutonomy,
         mockToolPlan: params.toolPlans?.[slug] ?? [],
       })
     );

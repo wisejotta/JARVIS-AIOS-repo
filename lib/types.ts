@@ -150,6 +150,8 @@ export interface AgentResult {
 export interface AgentRuntime {
   run(input: AgentInput): Promise<AgentResult>;
   plan(input: PlanningInput): Promise<Plan>;
+  /** Resume exactly one persisted, previously approved tool checkpoint. */
+  resumeApproved?(checkpoint: ExecutionCheckpoint): Promise<AgentResult>;
   /** budget is optional so existing callers/implementations keep working —
    * when the Commander has classified the objective (see lib/economy), it
    * passes the resulting ExecutionBudget through here; a runtime that
@@ -298,6 +300,8 @@ export interface TaskDraft {
   agentSlug: string;
   priority?: number;
   dependsOnDraftIndexes?: number[]; // indexes into the same TaskDraft[] array
+  expectedOutcome: string;
+  requiresToolExecution: boolean;
 }
 
 export interface Task {
@@ -307,6 +311,10 @@ export interface Task {
   planId?: UUID;
   parentTaskId?: UUID;
   agentId?: UUID;
+  /** Planner-authored acceptance outcome retained through persistence. */
+  expectedOutcome?: string;
+  /** True when completion must be supported by at least one executed tool call. */
+  requiresToolExecution?: boolean;
   title: string;
   description?: string;
   status: TaskStatus;
@@ -336,6 +344,8 @@ export interface TaskResult {
   output?: unknown;
   error?: string;
   toolCalls: ToolCallRecord[];
+  expectedOutcome?: string;
+  requiresToolExecution?: boolean;
 }
 
 export interface VerificationResult {
@@ -355,6 +365,39 @@ export interface VerificationCheck {
 // Approvals
 // ----------------------------------------------------------------------------
 
+export type ApprovalExecutionStatus =
+  | 'awaiting_approval'
+  | 'approved'
+  | 'executing'
+  | 'completed'
+  | 'failed'
+  | 'rejected'
+  | 'expired';
+
+export interface ExecutionStepCheckpoint {
+  toolSlug: string;
+  input: unknown;
+  providerCallId?: string;
+}
+
+/** Persisted continuation state for one approval-gated tool operation. */
+export interface ExecutionCheckpoint {
+  version: 1;
+  objectiveId: UUID;
+  taskId: UUID;
+  agentId: UUID;
+  pendingToolCallId: UUID;
+  approvalId?: UUID;
+  toolSlug: string;
+  originalToolInput: unknown;
+  stepIndex: number;
+  remainingExecutionSteps: ExecutionStepCheckpoint[];
+  taskState: 'approval_required';
+  runtime: 'mock' | 'llm';
+  executionStatus: ApprovalExecutionStatus;
+  runtimeState?: Record<string, unknown>;
+}
+
 export interface Approval {
   id: UUID;
   organizationId: UUID;
@@ -370,6 +413,9 @@ export interface Approval {
   expiresAt?: ISODateTime;
   approvedBy?: UUID;
   approvedAt?: ISODateTime;
+  resolvedBy?: UUID;
+  resolvedAt?: ISODateTime;
+  executionCheckpoint?: ExecutionCheckpoint;
 }
 
 /** Engine that decides whether a proposed action needs a human gate,

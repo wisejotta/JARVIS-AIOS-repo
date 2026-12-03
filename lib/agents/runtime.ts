@@ -7,8 +7,10 @@
 // the Commander never knows which one it's talking to.
 // ============================================================================
 
+import { randomUUID } from 'node:crypto';
 import type {
   AgentDefinition,
+  ExecutionCheckpoint,
   AgentInput,
   AgentResult,
   AgentRuntime,
@@ -19,12 +21,14 @@ import type {
   TaskResult,
   ToolCallRecord,
   ToolDefinition,
+  ExecutionStepCheckpoint,
   VerificationResult,
 } from '../types';
 import { InMemoryToolRegistry, assertAgentCanCallTool } from '../tools/registry';
 import { ApprovalEngine } from '../approvals/engine';
 import { AuditLogger } from '../audit/logger';
 import { verifyToolCallResult } from './verify';
+import { buildDeterministicSpecialistPlan } from './planning';
 
 export interface MockAgentRuntimeDeps {
   agent: AgentDefinition;
@@ -32,38 +36,34 @@ export interface MockAgentRuntimeDeps {
   approvalEngine: ApprovalEngine;
   audit: AuditLogger;
   orgAutonomy: Parameters<ApprovalEngine['requiresApproval']>[0]['orgAutonomy'];
+  getOrgAutonomy?: () => Promise<Parameters<ApprovalEngine['requiresApproval']>[0]['orgAutonomy']>;
   /** Tool slugs to call for this task, in order — stands in for real model
    * reasoning about which tools to invoke. A real runtime would derive this
    * from the LLM's tool-use output instead of a fixed list. */
   toolPlan: { slug: string; input: unknown }[];
 }
 
+interface MockResumeState {
+  pendingToolCallId: string;
+  approvalId: string;
+  toolSlug: string;
+  input: unknown;
+  remainingExecutionSteps: ExecutionStepCheckpoint[];
+  stepIndex: number;
+  priorToolCalls: ToolCallRecord[];
+}
+
 export class MockAgentRuntime implements AgentRuntime {
   constructor(private deps: MockAgentRuntimeDeps) {}
 
   async plan(input: PlanningInput): Promise<Plan> {
-    // A real runtime would prompt the model with the objective + available
-    // agents and get back a task graph. Here we produce a minimal, valid
-    // single-task plan so the orchestration layer has something real to run.
-    return {
-      id: `plan-${Date.now()}`,
-      objectiveId: input.objective.id,
-      version: 1,
-      summary: `Mock plan for: ${input.objective.title}`,
-      agentSlugs: input.availableAgents.map((a) => a.slug),
-      tasks: [
-        {
-          title: input.objective.title,
-          agentSlug: this.deps.agent.slug,
-        },
-      ],
-    };
+    return buildDeterministicSpecialistPlan(input);
   }
 
-  async run(input: AgentInput): Promise<AgentResult> {
+  async run(input: AgentInput, resume?: MockResumeState): Promise<AgentResult> {
     const start = Date.now();
-    const { agent, registry, approvalEngine, audit, orgAutonomy, toolPlan } = this.deps;
-    const toolCalls: ToolCallRecord[] = [];
+    const { agent, registry, approvalEngine, audit, toolPlan } = this.deps;
+    const toolCalls: ToolCallRecord[] = resume?.priorToolCalls.slice() ?? [];
     let costUsd = 0;
 
     await audit.logAgent('agent_run_started', agent.id, {
@@ -71,13 +71,26 @@ export class MockAgentRuntime implements AgentRuntime {
       metadata: { instruction: input.instruction },
     });
 
-    for (const step of toolPlan) {
+    const steps = resume
+      ? [{ slug: resume.toolSlug, input: resume.input }, ...resume.remainingExecutionSteps.map((step) => ({ slug: step.toolSlug, input: step.input }))]
+      : toolPlan;
+    for (let stepOffset = 0; stepOffset < steps.length; stepOffset += 1) {
+      const step = steps[stepOffset];
+      const isApprovedPendingCall = Boolean(resume && stepOffset === 0);
       const tool = registry.get(step.slug);
       if (!tool) {
+        const now = new Date().toISOString();
+        toolCalls.push({
+          id: randomUUID(), organizationId: agent.organizationId, agentId: agent.id,
+          taskId: input.taskId, toolSlug: step.slug, risk: 'critical', input: step.input,
+          status: 'failed', isSimulated: false, startedAt: now, completedAt: now,
+          error: `Tool is not registered: ${step.slug}`,
+        });
         await audit.logAgent('tool_not_found', agent.id, {
           taskId: input.taskId,
           toolSlug: step.slug,
           status: 'failed',
+          input: step.input,
         });
         continue;
       }
@@ -85,10 +98,18 @@ export class MockAgentRuntime implements AgentRuntime {
       try {
         assertAgentCanCallTool(agent.slug, tool);
       } catch (err) {
+        const now = new Date().toISOString();
+        toolCalls.push({
+          id: randomUUID(), organizationId: agent.organizationId, agentId: agent.id,
+          taskId: input.taskId, toolSlug: tool.slug, risk: tool.risk, input: step.input,
+          status: 'failed', isSimulated: false, startedAt: now, completedAt: now,
+          error: (err as Error).message,
+        });
         await audit.logAgent('tool_permission_denied', agent.id, {
           taskId: input.taskId,
           toolSlug: tool.slug,
           status: 'failed',
+          input: step.input,
           metadata: { error: (err as Error).message },
         });
         continue;
@@ -97,11 +118,11 @@ export class MockAgentRuntime implements AgentRuntime {
       const needsApproval = approvalEngine.requiresApproval({
         risk: tool.risk,
         agentPolicy: agent.approvalPolicy,
-        orgAutonomy,
+        orgAutonomy: this.deps.getOrgAutonomy ? await this.deps.getOrgAutonomy() : this.deps.orgAutonomy,
       });
 
       const record: ToolCallRecord = {
-        id: `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: isApprovedPendingCall ? resume!.pendingToolCallId : randomUUID(),
         organizationId: agent.organizationId,
         agentId: agent.id,
         taskId: input.taskId,
@@ -112,8 +133,24 @@ export class MockAgentRuntime implements AgentRuntime {
         isSimulated: false,
         startedAt: new Date().toISOString(),
       };
+      if (isApprovedPendingCall) record.approvalId = resume!.approvalId;
 
-      if (needsApproval) {
+      if (needsApproval && !isApprovedPendingCall) {
+        const executionCheckpoint: ExecutionCheckpoint = {
+          version: 1,
+          objectiveId: input.objectiveId,
+          taskId: input.taskId,
+          agentId: agent.id,
+          pendingToolCallId: record.id,
+          toolSlug: tool.slug,
+          originalToolInput: step.input,
+          stepIndex: (resume?.stepIndex ?? 0) + stepOffset,
+          remainingExecutionSteps: steps.slice(stepOffset + 1).map((remaining) => ({ toolSlug: remaining.slug, input: remaining.input })),
+          taskState: 'approval_required',
+          runtime: 'mock',
+          executionStatus: 'awaiting_approval',
+          runtimeState: { kind: 'mock', priorToolCalls: toolCalls },
+        };
         const approval = await approvalEngine.createApproval({
           organizationId: agent.organizationId,
           action: `${agent.name} wants to call ${tool.name}`,
@@ -123,6 +160,7 @@ export class MockAgentRuntime implements AgentRuntime {
           risk: tool.risk,
           proposedInput: step.input,
           expectedEffect: tool.description,
+          executionCheckpoint,
         });
         record.approvalId = approval.id;
         record.status = 'approval_required';
@@ -138,7 +176,7 @@ export class MockAgentRuntime implements AgentRuntime {
 
         // Execution halts here for this step in a real system — the
         // orchestrator resumes it once the approval resolves.
-        continue;
+        break;
       }
 
       const result = await this.executeTool(tool, step.input, agent);
@@ -209,6 +247,33 @@ export class MockAgentRuntime implements AgentRuntime {
 
   /** Returns a lightweight copy of this runtime with a different toolPlan —
    * used by execute() to apply a budget cap without mutating shared state. */
+  async resumeApproved(checkpoint: ExecutionCheckpoint): Promise<AgentResult> {
+    if (checkpoint.runtime !== 'mock' || !checkpoint.approvalId) {
+      throw new Error('This checkpoint cannot be resumed by the mock runtime.');
+    }
+    const pendingTool = this.deps.registry.get(checkpoint.toolSlug);
+    if (!pendingTool) throw new Error(`Approved tool is no longer registered: ${checkpoint.toolSlug}`);
+    assertAgentCanCallTool(this.deps.agent.slug, pendingTool);
+    const runtimeState = checkpoint.runtimeState ?? {};
+    const priorToolCalls = Array.isArray(runtimeState.priorToolCalls)
+      ? runtimeState.priorToolCalls as ToolCallRecord[]
+      : [];
+    return this.run({
+      taskId: checkpoint.taskId,
+      objectiveId: checkpoint.objectiveId,
+      instruction: `Resume approved ${checkpoint.toolSlug} operation.`,
+      context: {},
+    }, {
+      pendingToolCallId: checkpoint.pendingToolCallId,
+      approvalId: checkpoint.approvalId,
+      toolSlug: checkpoint.toolSlug,
+      input: checkpoint.originalToolInput,
+      remainingExecutionSteps: checkpoint.remainingExecutionSteps,
+      stepIndex: checkpoint.stepIndex,
+      priorToolCalls,
+    });
+  }
+
   private withToolPlan(toolPlan: { slug: string; input: unknown }[]): MockAgentRuntime {
     return new MockAgentRuntime({ ...this.deps, toolPlan });
   }

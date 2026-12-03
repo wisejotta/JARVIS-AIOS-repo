@@ -26,7 +26,8 @@
 // untouched.
 // ============================================================================
 
-import { POST, GET } from '../app/api/objectives/route';
+import { createGetHandler, createPostHandler } from '../app/api/objectives/route';
+import type { RequestAuthenticator } from '../lib/server/request-auth';
 import { getJarvisContext, type JarvisContext } from '../lib/server/jarvis-context';
 import { Commander } from '../lib/orchestration/commander';
 import { CapabilityRegistry } from '../lib/capabilities/registry';
@@ -58,6 +59,18 @@ export interface CheckResult {
 let passCount = 0;
 let failCount = 0;
 let results: CheckResult[] = [];
+
+const testAuthenticator: RequestAuthenticator = async (request) => ({
+  ok: true,
+  context: {
+    userId: 'test-user-live-path',
+    organizationId: request.headers.get('x-organization-id') ?? 'org-live-default',
+    role: 'owner',
+    isSuperAdmin: true,
+  },
+});
+const postObjective = createPostHandler(testAuthenticator);
+const getObjective = createGetHandler(testAuthenticator);
 
 function check(label: string, condition: boolean, detail?: string): void {
   results.push({ label, passed: condition, detail });
@@ -117,7 +130,7 @@ function scenario(label: string) {
 }
 
 async function post(org: string, body: Record<string, unknown>) {
-  const response = await POST(
+  const response = await postObjective(
     new Request('http://localhost/api/objectives', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-organization-id': org },
@@ -234,7 +247,7 @@ export async function main(): Promise<{ passCount: number; failCount: number; re
       Array.isArray(created?.metadata?.required) && created?.metadata?.assignedCount === 1 && Array.isArray(created?.metadata?.gaps)
     );
 
-    const viaGet = await GET(new Request('http://localhost/api/objectives', { headers: { 'x-organization-id': org } }));
+    const viaGet = await getObjective(new Request('http://localhost/api/objectives', { headers: { 'x-organization-id': org } }));
     const getJson: unknown = await viaGet.json();
     const entries = isRecord(getJson) && Array.isArray(getJson.entries) ? getJson.entries : [];
     check(

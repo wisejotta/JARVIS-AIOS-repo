@@ -67,15 +67,17 @@ const DEFAULT_DEMO_TOOL_PLANS: AgentToolPlans = {
 
 const DEFAULT_ORG_AUTONOMY: AutonomyLevel = 'supervised';
 
-/** Who counts as super admin. Single-operator setup: a comma-separated env
- * var allowlist of profile ids. Swap for a Postgres-backed check
- * (profiles.is_super_admin) in real mode without touching callers. */
+/** Super-admin authority comes from the verified profile row and fails closed. */
 function buildIsSuperAdmin() {
-  const allowlist = (process.env.SUPER_ADMIN_USER_IDS ?? '')
-    .split(',')
-    .map((s: string) => s.trim())
-    .filter(Boolean);
-  return async (userId: UUID) => allowlist.includes(userId);
+  return async (userId: UUID) => {
+    try {
+      const { getServerClient } = await import('../db/supabase-client');
+      const { data, error } = await getServerClient().from('profiles').select('is_super_admin').eq('id', userId).maybeSingle();
+      return !error && data?.is_super_admin === true;
+    } catch {
+      return false;
+    }
+  };
 }
 
 export function getJarvisContext(organizationId: UUID): JarvisContext {
@@ -84,12 +86,14 @@ export function getJarvisContext(organizationId: UUID): JarvisContext {
 
   const runtime = buildRuntimeGraph({ organizationId });
   const agents = buildAgentDefinitions(organizationId);
+  const controlSurface = new InMemoryOrgControlSurface();
   const agentRuntimes = buildAgentRuntimes({
     agents,
     registry: runtime.toolRegistry,
     approvalEngine: runtime.approvalEngine,
     audit: runtime.audit,
     orgAutonomy: DEFAULT_ORG_AUTONOMY,
+    getOrgAutonomy: async () => await controlSurface.getOrganizationAutonomy(organizationId) ?? DEFAULT_ORG_AUTONOMY,
     toolPlans: DEFAULT_DEMO_TOOL_PLANS,
   });
 
@@ -109,8 +113,6 @@ export function getJarvisContext(organizationId: UUID): JarvisContext {
 
   const escalations = new InMemoryEscalationStore();
   const collaboration = new InMemoryCollaborationBus();
-  const controlSurface = new InMemoryOrgControlSurface();
-
   const controller = new RuleBasedController({
     capabilities,
     escalations,
@@ -120,6 +122,23 @@ export function getJarvisContext(organizationId: UUID): JarvisContext {
 
   const superAdmin = new DefaultSuperAdminGateway({
     isSuperAdmin: buildIsSuperAdmin(),
+    validateTarget: async (targetOrganizationId, targetType, targetId) => {
+      if (targetOrganizationId !== organizationId) return false;
+      switch (targetType) {
+        case 'agent':
+          return !!targetId && [...agents.values()].some((agent) => agent.id === targetId && agent.organizationId === organizationId);
+        case 'task':
+          return !!targetId && !!(await runtime.taskStore.get(organizationId, targetId));
+        case 'approval':
+          return !!targetId && !!(await runtime.approvalEngine.get(organizationId, targetId));
+        case 'escalation':
+          return !!targetId && !!(await escalations.get(organizationId, targetId));
+        case 'organization':
+          return !targetId || targetId === organizationId;
+        case 'controller':
+          return !targetId || targetId === organizationId;
+      }
+    },
     approvalEngine: runtime.approvalEngine,
     escalations,
     controlSurface,
@@ -161,19 +180,4 @@ export function getJarvisContext(organizationId: UUID): JarvisContext {
   };
   contextCache.set(organizationId, context);
   return context;
-}
-
-/** Resolve the org id for a request. Demo mode has one implicit org; real
- * mode should replace this with the org derived from the authenticated
- * user's session (see profiles.organization_id in schema.sql). */
-export function resolveOrganizationId(request: Request): UUID {
-  const header = request.headers.get('x-organization-id');
-  return header ?? process.env.DEMO_ORGANIZATION_ID ?? 'org-demo';
-}
-
-/** Resolve the acting user id for a request — used to check super admin
- * status. Demo mode reads a header; real mode should derive this from the
- * authenticated session instead of trusting client input. */
-export function resolveUserId(request: Request): UUID | undefined {
-  return request.headers.get('x-user-id') ?? undefined;
 }

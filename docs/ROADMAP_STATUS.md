@@ -1,5 +1,36 @@
 # JARVIS AIOS — Roadmap Status
 
+## F0.1 — Trusted API authentication (implementation added; verification pending)
+
+The API now requires a Supabase Bearer access token on every route. The
+server verifies the token through Supabase Auth, loads the matching
+`profiles` row using the verified Auth user id, derives the organization
+from that profile, and uses the verified user id for approval and admin
+audit actors. A supplied `x-organization-id` is accepted only when it
+matches that membership; `x-user-id`, `actorId`, and `resolvedBy` are no
+longer identity sources.
+
+Bearer authentication fits the current API-only project: there is no
+frontend login/session flow, and `lib/db/supabase-client.ts` already has a
+user client that accepts an access token. Verification uses
+`supabase.auth.getUser(token)` so the server checks the token with Auth.
+Organization membership uses the server-only service-role client, scoped
+to the verified user id.
+
+Regression coverage was added for token parsing, invalid tokens, missing
+membership, organization-header mismatch, identity service failures, and
+unauthenticated requests across all API methods. The live objective-path
+suite now injects a test identity while preserving the same route logic.
+`npm test` now passes all 11 suites (33 Jest wrapper tests), and
+`npm run typecheck` completes cleanly. Two pre-existing workspace suites
+were made Windows-portable by using the OS temp directory instead of a
+hard-coded `/tmp` path.
+
+This phase is **not yet marked complete**: the Supabase tools report no
+linked project, and no local `.env.local` is present, so a real signed-in
+request has not been exercised. Configure a Supabase project and verify
+token validation plus profile lookup before treating F0.1 as complete.
+
 **As of:** the "add a first real Workflow provider" commit (on top of "add
 a minimal Verification layer", on top of "add Jest + CI", on top of "wire
 capability and context engines into live commander", on top of `0e82f5f`;
@@ -14,6 +45,303 @@ document are now **resolved**: the capability/context layer was dormant in
 production (fixed), automated testing was manual-scripts-only (fixed), the
 previous "Verification Layer: 0%" claim was wrong (corrected), and
 `providerType: 'workflow'` was always unavailable (now real — see below).
+
+## F0.2 — Role authorization and tenant scoping (implementation added; live verification pending)
+
+Organization writes and approval resolution are limited to `owner`,
+`administrator`, `operator`, and `manager` memberships. Read-only roles and
+unknown role values fail closed. The admin action and escalation endpoints,
+including super-admin history, require the verified profile's
+`is_super_admin` flag. The gateway also rechecks that flag from the server-side
+profile row before accepting a privileged action.
+
+Approval, escalation, and task reads/updates now require the authenticated
+organization in their store APIs. Super-admin actions must use a target type
+that matches the action, validate the target against that organization, and
+include a non-empty reason. Action history and the general audit trail record
+the verified actor, organization, action, target, and reason. No schema/RLS
+changes were included; those remain in F1.
+
+Added authorization-role and cross-tenant store regression tests. At this
+revision, `npm.cmd run typecheck` succeeds and `npm.cmd test -- --runInBand`
+passes 13 suites / 39 tests. A live Supabase integration check remains
+unavailable because no project credentials are configured in this workspace.
+
+**As of:** 2026-12-02.
+
+## F0.3 — Workspace filesystem isolation (path hardening implemented; OS race isolation pending)
+
+Workspace inputs now reject traversal segments, POSIX and Windows absolute
+paths, drive-qualified paths, UNC paths, and unsafe rename names. Every
+workspace tool validates the configured root and each existing path component
+with `lstat` and `realpath`; symlinks and paths outside the pinned workspace
+root are rejected. Move source/destination, rename source/destination, search,
+read, create, update, and delete all pass through that boundary. Recursive
+search skips symlinks, and operations cannot move, rename, or remove the root.
+
+Added adversarial Jest coverage for traversal, absolute and UNC paths,
+external symlink targets, symlinked parents, rename traversal, move and delete
+through links, and a redirected workspace root. `npm.cmd run typecheck`
+passes, and the complete suite passes 14 suites / 49 tests.
+
+F0.3 remains **incomplete** for hostile concurrent filesystem changes: Node's
+portable path APIs cannot make a multi-component operation atomic against a
+process racing symlink or directory replacement. The checks narrow that
+window and detect root replacement, but production use still needs an OS
+workspace sandbox (or equivalent descriptor-relative safe operations) before
+the full F0 acceptance criteria can be claimed.
+
+**As of:** 2026-12-02.
+
+## F0 security verification
+
+The combined security suite covers missing/invalid bearer tokens, forged
+identity headers, cross-organization header rejection, role denial,
+ordinary-member super-admin denial, cross-organization approval resolution,
+tenant-scoped stores, and workspace traversal/symlink attacks. The API auth
+test invokes every exported route method without credentials. Live Supabase
+verification and OS-level filesystem race isolation remain open.
+
+**Evidence:** `npm.cmd run typecheck` succeeds; `npm.cmd test -- --runInBand`
+passes 14 suites / 49 tests; `git diff --check` passes.
+
+## F1.1 — SQL dependency ordering (source corrected; fresh-database verification pending)
+
+Moved `projects` before the tables that reference it. Deferred the
+`agent_runs.task_id` and `tool_calls.task_id` / `tool_calls.approval_id`
+foreign keys until their target tables exist, removing the duplicate inline
+approval foreign key. A static dependency scan of all table foreign keys
+reports no forward references, and a scan finds no foreign-key column lacking
+a leading index. Added indexes for missing lookup paths, including task
+dependencies, execution records, approvals, and CRM relations.
+
+Fresh PostgreSQL execution remains unverified: `psql` is unavailable and
+Docker Desktop's engine is not running in this workspace. No data migration
+or destructive table changes were made. F1.1 stays open until the schema is
+applied to a clean database and the migration path is exercised.
+
+**As of:** 2026-12-02.
+
+## F1.2 — Row-Level Security policies (implementation added; database verification pending)
+
+Replaced the enable-only RLS sketch with policies and enabled RLS across all
+35 public tables. Fixed-search-path `SECURITY DEFINER` helpers read the
+authenticated profile without recursively invoking the profiles policy and
+derive organization, role, and super-admin authority from that row. Tenant
+members receive organization-scoped reads; operator roles can mutate selected
+business records; deletes and agent/integration configuration are limited to
+organization administrators. Child tables derive access through their
+owning agent, run, objective, task, document, or project. Task dependency and
+project-task policies require same-organization parents. Escalations and
+super-admin history are super-admin-only; API credentials and system-managed
+records have no authenticated write policy. Profile edits are limited to
+`full_name` and `avatar_url`.
+
+Static coverage checks find RLS enabled on all 35 tables, at least one policy
+on every table except intentionally service-role-only `api_credentials`, and
+no duplicate policy names. The policies have not been executed against
+PostgreSQL or Supabase because the local Docker engine is unavailable and no
+project is linked. Service-role clients still bypass RLS, so application
+organization scoping remains required. F1.2 is not marked complete until
+cross-tenant read/write behavior is exercised using authenticated database
+roles.
+
+**As of:** 2026-12-02.
+
+## F1.3 — Database integrity constraints (source updated; live verification pending)
+
+Added database checks and triggers for lifecycle and tenant integrity. Tasks
+can only move through the declared execution-state transitions; approvals
+start pending and can be resolved once, with terminal-state overrides
+reserved for Supabase service-role requests. Expiration requires an elapsed
+`expires_at`. Escalations follow open → acknowledged/resolved → resolved,
+and terminal task, run, and tool-call records receive consistent completion
+timestamps. Approval resolution metadata now records the resolving profile
+and timestamp for approved/rejected decisions, while expiration and
+cancellation remain distinct.
+
+`enforce_organization_links` validates same-organization references across
+tasks and dependencies, approvals, tool calls, runs, agents, projects,
+documents, CRM records, audit actors, and other linked rows. Organization
+ownership is immutable. Human audit actors and approval/escalation resolvers
+must be profiles in that organization. Idempotent tool definitions require
+an idempotency key, with a unique per-organization/per-tool key index.
+Progress, nonnegative task cost, resolution metadata, expiry ordering, and
+audit actor type have explicit check constraints.
+
+`npm.cmd run typecheck` succeeds; `npm.cmd test -- --runInBand --silent`
+passes 14 suites / 49 tests; and `git diff --check` is clean. These checks
+do not execute the SQL. A fresh PostgreSQL/Supabase application and
+cross-tenant trigger tests remain pending because Docker Desktop's engine is
+unavailable and no Supabase project is linked. F1.3 therefore remains open
+until the schema is applied to a clean database and its transitions and
+cross-organization rejection cases are exercised against PostgreSQL.
+
+**As of:** 2026-12-02.
+
+## F1.4 — Persistence contracts (adapter checks added; live integration pending)
+
+The Supabase approval, audit, and task adapters now have Jest contract tests
+for tenant filters, row mapping, decision metadata, audit query filters,
+task dependency round-tripping, and database error propagation. These use a
+recording Supabase-client double: they verify the adapter's requests and
+mapping, but are not PostgreSQL/Supabase integration tests. An opt-in real
+database suite is also in place; it creates an isolated organization fixture,
+round-trips task dependencies, a pending approval, and an audit event, then
+deletes that fixture. Run it only against a dedicated test project by setting
+`RUN_SUPABASE_INTEGRATION=1`, `JARVIS_TEST_SUPABASE_URL`, and
+`JARVIS_TEST_SUPABASE_SERVICE_ROLE_KEY`, then running
+`npm.cmd test -- --runInBand tests/persistence-stores.integration.test.ts`.
+
+The task adapter previously inserted task rows while dropping each task's
+`dependsOn` edges. `SupabaseTaskStore.insertMany()` now sends rows and edges
+through `insert_tasks_with_dependencies(jsonb)`, a `SECURITY INVOKER` SQL
+function that writes both within one database transaction. The schema
+function's table inserts still pass through RLS and the F1.3 tenant-link
+triggers. The adapter reads the persisted dependency rows back after insert.
+
+**Mode contract:** demo mode intentionally keeps approvals, audit entries,
+tasks, and the executable tool registry in memory. In the runtime-mode
+builder, real mode uses Supabase for approvals, audit entries, and tasks;
+tool registry definitions remain in memory because they are function
+references. Capability/context registries are seeded process configuration.
+Escalations, collaboration messages, super-admin action history, organization
+control state, and the per-organization context cache are still in memory,
+including in real mode; they are not restart-safe persistence.
+
+The live `getJarvisContext()` path still calls `buildRuntimeGraph()` without
+a Supabase client or real tool providers. Therefore setting `JARVIS_MODE=real`
+currently fails early with a configuration error, rather than switching live
+API routes to persistent stores. This wiring is deferred to the later
+real-runtime integration work. `schema.sql` remains the only database
+baseline; no existing-database migration path is implemented or exercised.
+
+Current checks: `npm.cmd run typecheck` succeeds; Jest passes 15 suites / 53
+tests, with the opt-in database integration suite skipped because no test
+project credentials are configured. Docker's local engine remains
+unavailable, and the Supabase project-list tool could not connect, so real
+store integration and fresh-schema checks remain open. F1.4 and overall F1
+are not complete until those checks and a reproducible migration path are in
+place.
+
+**As of:** 2026-12-02.
+
+## F2.1 — Validated specialist planning (implementation in progress; tests deferred)
+
+Mock and LLM-backed runtimes now share a deterministic first-pass planner.
+It selects specialist agents from objective intent and available capability
+assignments instead of assigning the objective to Commander. The Commander
+validates plan identity/metadata, non-empty tasks, same-organization available
+specialists, declared outcomes, tool-execution requirements, priorities,
+agent roster consistency, and backward-only dependency edges before creating
+tasks. Invalid and empty plans fail closed.
+
+Materialized task IDs are UUIDs. Task rows retain `expectedOutcome` and
+`requiresToolExecution`, and dependency edges are preserved in memory and by
+the Supabase batch-insert RPC. The sequential Commander now holds dependent
+tasks in `waiting` unless every prerequisite completed. A task that requires
+a tool call fails rather than completing when no successful tool call was
+recorded.
+
+Planning is still heuristic rather than model-generated; the LLM runtime does
+not yet ask its model to return a structured task graph. Acceptance and
+regression tests are intentionally deferred until the final verification
+pass, per the current instruction. F2.1 remains provisional until then.
+
+**As of:** 2026-12-02.
+
+## F2.2 — Persisted approval checkpoints (implementation in progress; tests deferred)
+
+Risk-gated tool calls now save a versioned checkpoint containing the exact
+task, objective, agent, tool input, tool-call identity, step index, remaining
+steps, runtime kind, and runtime-specific continuation state. Both the mock
+and LLM runtimes expose a resume path that executes the approved pending
+operation and continues from the saved state. The API resolution route invokes
+that path for task-bound approvals; rejection, cancellation, and expiry mark
+the task cancelled without executing the saved tool operation.
+
+Execution claims and completion/failure updates are persisted through
+organization-scoped database RPCs. Claiming transitions an approved checkpoint
+to `executing` atomically, which prevents a second worker from claiming it.
+Executing and terminal checkpoints cannot be reopened, including through the
+super-admin force-resolution path. The in-memory store implements the same
+state transitions for deterministic use.
+
+Acceptance tests, typecheck, migration application, and real database
+concurrency checks are deferred to the final verification pass as requested.
+The SQL remains part of the fresh-schema baseline; a migration for an already
+deployed database and recovery for a worker crash after claim still need to be
+handled in that pass. A claimed checkpoint is deliberately not replayed after
+an ambiguous crash, since replay could duplicate an external side effect.
+
+**As of:** 2026-12-02.
+
+## F2.3 — Dependency-aware task execution (implementation in progress; tests deferred)
+
+Plan dependencies may now refer to any task in the plan. The planner
+validator checks dependency indexes and duplicates, then runs a stable
+topological sort and rejects cycles before materializing tasks. The Commander
+executes in that topological order while retaining the original dependency
+edges in persistence. Dependents whose prerequisites are still pending remain
+`waiting`; dependents of failed or cancelled prerequisites are cancelled with
+the blocker IDs recorded.
+
+When an approval resolves, the Commander re-reads the objective's persisted
+tasks and resumes dependency-waiting tasks whose prerequisites completed. It
+also propagates failure/cancellation to newly blocked descendants. This
+remains a sequential in-process scheduler; distributed queueing and
+cross-instance task claiming are not implemented yet. Tests, typecheck, and
+live database checks remain deferred to the final verification pass.
+
+**As of:** 2026-12-03.
+
+## F2.4 — Record every failed tool attempt (implementation in progress; tests deferred)
+
+Both runtimes now append a failed `ToolCallRecord` when a planned or
+model-proposed tool is missing or denied by the agent permission policy.
+Unknown tools use critical risk because their risk cannot be established;
+registered but disallowed tools retain their registry risk. Provider
+exceptions continue to become failed records through the tool execution
+wrapper. Regression tests remain deferred to the final verification pass.
+
+**As of:** 2026-12-03.
+
+## F2.5 — Require explicit verification evidence (implementation in progress; tests deferred)
+
+The shared verifier now receives each task's declared expected outcome and
+tool-execution requirement. A tool-required task needs at least one completed
+tool call; a reasoning-only task needs non-empty text output. Every task must
+declare an expected outcome, and failed, denied, or missing tool records fail
+the shared baseline checks. Existing read-only postcondition checks continue
+to add business-effect evidence where a genuine checker exists.
+
+This provides explicit evidence-presence checks but does not yet judge whether
+free-form text semantically satisfies the expected outcome. Domain-specific
+acceptance validators remain necessary for that. Regression tests and
+typechecking remain deferred to the final verification pass.
+
+**As of:** 2026-12-03.
+
+## F2.6 — Read current organization controls (implementation in progress; tests deferred)
+
+The runtime now reads organization autonomy from the control surface at each
+tool approval decision, including resumed LLM calls. The fast path reads the
+current value before dispatch, and the Agent Center reports approval needs
+using the current setting. Tasks stop at organization pause boundaries and
+the admin resume action retries dependency-eligible tasks marked as paused.
+
+The current control surface is still process-local memory, not the
+`organizations.autonomy_level` database column, so settings do not survive
+restarts or coordinate across server instances. A pause also takes effect
+between task dispatches; interrupting a multi-tool task safely requires a
+persisted runtime checkpoint, which is not yet implemented. Those persistence,
+mid-task interruption, and live Supabase checks remain for the final pass.
+
+**As of:** 2026-12-03.
+
+The deferred acceptance and environment checks are tracked in
+[FINAL_VERIFICATION_PLAN.md](./FINAL_VERIFICATION_PLAN.md). F0–F2 remain
+provisional until those applicable checks have real results.
 
 ## Verification snapshot (re-run this pass)
 

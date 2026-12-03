@@ -7,11 +7,11 @@
 // ============================================================================
 
 import { NextResponse } from 'next/server';
-import { getJarvisContext, resolveOrganizationId } from '../../../lib/server/jarvis-context';
+import { getJarvisContext } from '../../../lib/server/jarvis-context';
+import { withRequestContext } from '../../../lib/server/request-context';
 
-export async function GET(request: Request) {
-  const organizationId = resolveOrganizationId(request);
+export const GET = withRequestContext(async (_request, { organizationId }) => {
   const context = getJarvisContext(organizationId);
   const pending = await context.runtime.approvalEngine.listPending(organizationId);
   return NextResponse.json({ approvals: pending });
-}
+});

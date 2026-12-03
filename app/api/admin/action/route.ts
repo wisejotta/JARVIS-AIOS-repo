@@ -7,7 +7,7 @@
 // Controller instruction. Body:
 //
 //   {
-//     actorId: string,          // must pass superAdmin.isSuperAdmin()
+//     actorId: ignored; derived from the verified Supabase access token
 //     type: SuperAdminActionType,
 //     targetType: "agent" | "task" | "approval" | "escalation" | "organization" | "controller",
 //     targetId?: string,
@@ -23,7 +23,8 @@
 
 import { NextResponse } from 'next/server';
 import type { SuperAdminActionType } from '../../../../lib/types';
-import { getJarvisContext, resolveOrganizationId } from '../../../../lib/server/jarvis-context';
+import { getJarvisContext } from '../../../../lib/server/jarvis-context';
+import { withRequestContext } from '../../../../lib/server/request-context';
 
 const VALID_ACTION_TYPES: SuperAdminActionType[] = [
   'force_approve',
@@ -38,44 +39,48 @@ const VALID_ACTION_TYPES: SuperAdminActionType[] = [
   'issue_directive',
 ];
 
-export async function POST(request: Request) {
-  const organizationId = resolveOrganizationId(request);
+export const POST = withRequestContext(async (request, auth) => {
+  const { organizationId, userId } = auth;
+  if (!auth.isSuperAdmin) return NextResponse.json({ error: 'Not authorized — super admin only.' }, { status: 403 });
   const body = await request.json().catch(() => null);
 
-  if (!body || typeof body.actorId !== 'string' || !body.actorId) {
-    return NextResponse.json({ error: '"actorId" is required' }, { status: 400 });
-  }
-  if (!VALID_ACTION_TYPES.includes(body.type)) {
+  if (!body || !VALID_ACTION_TYPES.includes(body.type)) {
     return NextResponse.json({ error: `"type" must be one of: ${VALID_ACTION_TYPES.join(', ')}` }, { status: 400 });
   }
 
   const context = getJarvisContext(organizationId);
 
-  if (!(await context.superAdmin.isSuperAdmin(body.actorId))) {
+  if (!(await context.superAdmin.isSuperAdmin(userId))) {
     return NextResponse.json({ error: 'Not authorized — super admin only.' }, { status: 403 });
   }
 
   try {
     const action = await context.superAdmin.act({
       organizationId,
-      actorId: body.actorId,
+      actorId: userId,
       type: body.type,
       targetType: body.targetType,
       targetId: body.targetId,
       payload: body.payload,
       reason: body.reason,
     });
+    if ((body.type === 'force_approve' || body.type === 'force_reject') && body.targetId) {
+      const approval = await context.runtime.approvalEngine.get(organizationId, body.targetId);
+      if (approval?.taskId) await context.commander.resumeApproval(approval);
+    }
+    if (body.type === 'resume_organization') await context.commander.resumePausedTasks();
     return NextResponse.json({ action });
   } catch (err) {
     return NextResponse.json({ error: (err as Error).message }, { status: 400 });
   }
-}
+});
 
-export async function GET(request: Request) {
+export const GET = withRequestContext(async (_request, auth) => {
+  const { organizationId } = auth;
+  if (!auth.isSuperAdmin) return NextResponse.json({ error: 'Not authorized — super admin only.' }, { status: 403 });
   // Super admin action history — an audit trail specifically for this
   // authority level, separate from the general activity feed.
-  const organizationId = resolveOrganizationId(request);
   const context = getJarvisContext(organizationId);
   const history = await context.superAdmin.history(organizationId);
   return NextResponse.json({ history });
-}
+});

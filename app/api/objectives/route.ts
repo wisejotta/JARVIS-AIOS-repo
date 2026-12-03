@@ -16,14 +16,18 @@
 
 import { NextResponse } from 'next/server';
 import type { Objective } from '../../../lib/types';
-import { getJarvisContext, resolveOrganizationId } from '../../../lib/server/jarvis-context';
+import { getJarvisContext } from '../../../lib/server/jarvis-context';
+import { withRequestContext } from '../../../lib/server/request-context';
+import type { RequestAuthenticator } from '../../../lib/server/request-auth';
+import { hasOrganizationRole } from '../../../lib/server/request-auth';
 
 function isNonEmptyStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((id) => typeof id === 'string' && id.trim().length > 0);
 }
 
-export async function POST(request: Request) {
-  const organizationId = resolveOrganizationId(request);
+async function handlePost(request: Request, auth: import('../../../lib/server/request-auth').RequestAuthContext) {
+  const { organizationId, userId } = auth;
+  if (!hasOrganizationRole(auth)) return NextResponse.json({ error: 'Organization operator role required.' }, { status: 403 });
   const body = await request.json().catch(() => null);
 
   if (!body || typeof body.title !== 'string' || typeof body.rawCommand !== 'string') {
@@ -47,6 +51,7 @@ export async function POST(request: Request) {
   const objective: Objective = {
     id: `obj-${Date.now()}`,
     organizationId,
+    createdBy: userId,
     projectId: body.projectId,
     title: body.title,
     rawCommand: body.rawCommand,
@@ -65,11 +70,22 @@ export async function POST(request: Request) {
   }
 }
 
-export async function GET(request: Request) {
+async function handleGet(_request: Request, { organizationId }: { organizationId: string; userId: string }) {
   // Convenience: list recent objective activity via the audit trail rather
   // than requiring a separate objectives-list store for the MVP.
-  const organizationId = resolveOrganizationId(request);
   const context = getJarvisContext(organizationId);
   const entries = await context.runtime.audit.recent({ limit: 50 });
   return NextResponse.json({ entries });
 }
+
+// Factories keep the real route logic testable with a deterministic identity.
+export function createPostHandler(authenticate?: RequestAuthenticator) {
+  return authenticate ? withRequestContext(handlePost, authenticate) : withRequestContext(handlePost);
+}
+
+export function createGetHandler(authenticate?: RequestAuthenticator) {
+  return authenticate ? withRequestContext(handleGet, authenticate) : withRequestContext(handleGet);
+}
+
+export const POST = createPostHandler();
+export const GET = createGetHandler();

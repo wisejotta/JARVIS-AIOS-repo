@@ -8,9 +8,11 @@
 
 import type {
   Approval,
+  ApprovalExecutionStatus,
   ApprovalPolicy,
   ApprovalStatus,
   AutonomyLevel,
+  ExecutionCheckpoint,
   RiskLevel,
   UUID,
 } from '../types';
@@ -37,12 +39,20 @@ const HARD_APPROVAL_FLOOR: RiskLevel = 'critical';
 export interface ApprovalStore {
   insert(approval: Omit<Approval, 'id' | 'createdAt'>): Promise<Approval>;
   updateStatus(
+    organizationId: UUID,
     id: UUID,
     status: ApprovalStatus,
     resolvedBy?: UUID
   ): Promise<Approval>;
-  get(id: UUID): Promise<Approval | undefined>;
+  get(organizationId: UUID, id: UUID): Promise<Approval | undefined>;
   listPending(organizationId: UUID): Promise<Approval[]>;
+  claimExecution(organizationId: UUID, id: UUID): Promise<Approval | undefined>;
+  finishExecution(
+    organizationId: UUID,
+    id: UUID,
+    status: Extract<ApprovalExecutionStatus, 'completed' | 'failed'>,
+    result?: unknown
+  ): Promise<Approval>;
 }
 
 export class InMemoryApprovalStore implements ApprovalStore {
@@ -54,32 +64,85 @@ export class InMemoryApprovalStore implements ApprovalStore {
       ...input,
       id: `approval-${++this.seq}`,
       createdAt: new Date().toISOString(),
+      executionCheckpoint: input.executionCheckpoint
+        ? { ...input.executionCheckpoint, approvalId: `approval-${this.seq}`, executionStatus: 'awaiting_approval' }
+        : undefined,
     };
     this.approvals.set(approval.id, approval);
     return approval;
   }
 
-  async updateStatus(id: UUID, status: ApprovalStatus, resolvedBy?: UUID): Promise<Approval> {
+  async updateStatus(organizationId: UUID, id: UUID, status: ApprovalStatus, resolvedBy?: UUID): Promise<Approval> {
     const existing = this.approvals.get(id);
-    if (!existing) throw new Error(`Approval not found: ${id}`);
+    if (!existing || existing.organizationId !== organizationId) throw new Error(`Approval not found: ${id}`);
+    const resolvedAt = ['approved', 'rejected', 'expired', 'cancelled'].includes(status)
+      ? new Date().toISOString()
+      : undefined;
     const updated: Approval = {
       ...existing,
       status,
-      approvedBy: status === 'approved' ? resolvedBy : existing.approvedBy,
-      approvedAt: status === 'approved' ? new Date().toISOString() : existing.approvedAt,
+      approvedBy: status === 'approved' ? resolvedBy : undefined,
+      approvedAt: status === 'approved' ? resolvedAt : undefined,
+      resolvedBy: status === 'approved' || status === 'rejected' ? resolvedBy : undefined,
+      resolvedAt,
+      executionCheckpoint: existing.executionCheckpoint
+        ? {
+            ...existing.executionCheckpoint,
+            executionStatus: status === 'approved' ? 'approved'
+              : status === 'rejected' ? 'rejected'
+                : status === 'cancelled' ? 'rejected'
+                : status === 'expired' ? 'expired'
+                  : existing.executionCheckpoint.executionStatus,
+          }
+        : undefined,
     };
     this.approvals.set(id, updated);
     return updated;
   }
 
-  async get(id: UUID): Promise<Approval | undefined> {
-    return this.approvals.get(id);
+  async get(organizationId: UUID, id: UUID): Promise<Approval | undefined> {
+    const approval = this.approvals.get(id);
+    return approval?.organizationId === organizationId ? approval : undefined;
   }
 
   async listPending(organizationId: UUID): Promise<Approval[]> {
     return [...this.approvals.values()].filter(
       (a) => a.organizationId === organizationId && a.status === 'pending'
     );
+  }
+
+  async claimExecution(organizationId: UUID, id: UUID): Promise<Approval | undefined> {
+    const existing = this.approvals.get(id);
+    if (!existing || existing.organizationId !== organizationId || existing.status !== 'approved'
+      || existing.executionCheckpoint?.executionStatus !== 'approved') return undefined;
+    const claimed: Approval = {
+      ...existing,
+      executionCheckpoint: { ...existing.executionCheckpoint, executionStatus: 'executing' },
+    };
+    this.approvals.set(id, claimed);
+    return claimed;
+  }
+
+  async finishExecution(
+    organizationId: UUID,
+    id: UUID,
+    status: Extract<ApprovalExecutionStatus, 'completed' | 'failed'>,
+    result?: unknown
+  ): Promise<Approval> {
+    const existing = this.approvals.get(id);
+    if (!existing || existing.organizationId !== organizationId || existing.executionCheckpoint?.executionStatus !== 'executing') {
+      throw new Error(`Approval execution claim not found: ${id}`);
+    }
+    const finished: Approval = {
+      ...existing,
+      executionCheckpoint: {
+        ...existing.executionCheckpoint,
+        executionStatus: status,
+        runtimeState: { ...(existing.executionCheckpoint.runtimeState ?? {}), result },
+      },
+    };
+    this.approvals.set(id, finished);
+    return finished;
   }
 }
 
@@ -114,16 +177,17 @@ export class ApprovalEngine {
   }
 
   async resolve(
+    organizationId: UUID,
     approvalId: UUID,
     decision: 'approved' | 'rejected',
     resolvedBy: UUID
   ): Promise<Approval> {
-    const approval = await this.store.get(approvalId);
+    const approval = await this.store.get(organizationId, approvalId);
     if (!approval) throw new Error(`Approval not found: ${approvalId}`);
     if (approval.status !== 'pending') {
       throw new Error(`Approval ${approvalId} is not pending (status: ${approval.status})`);
     }
-    return this.store.updateStatus(approvalId, decision, resolvedBy);
+    return this.store.updateStatus(organizationId, approvalId, decision, resolvedBy);
   }
 
   /**
@@ -133,13 +197,17 @@ export class ApprovalEngine {
    * everything else should go through `resolve`.
    */
   async forceResolve(
+    organizationId: UUID,
     approvalId: UUID,
     decision: 'approved' | 'rejected',
     resolvedBy: UUID
   ): Promise<Approval> {
-    const approval = await this.store.get(approvalId);
+    const approval = await this.store.get(organizationId, approvalId);
     if (!approval) throw new Error(`Approval not found: ${approvalId}`);
-    return this.store.updateStatus(approvalId, decision, resolvedBy);
+    if (approval.executionCheckpoint && ['executing', 'completed', 'failed', 'rejected', 'expired'].includes(approval.executionCheckpoint.executionStatus)) {
+      throw new Error(`Approval ${approvalId} checkpoint is ${approval.executionCheckpoint.executionStatus}; it cannot be reopened or replayed.`);
+    }
+    return this.store.updateStatus(organizationId, approvalId, decision, resolvedBy);
   }
 
   async expireStale(organizationId: UUID): Promise<Approval[]> {
@@ -148,7 +216,7 @@ export class ApprovalEngine {
     const expired: Approval[] = [];
     for (const approval of pending) {
       if (approval.expiresAt && new Date(approval.expiresAt).getTime() < now) {
-        expired.push(await this.store.updateStatus(approval.id, 'expired'));
+        expired.push(await this.store.updateStatus(organizationId, approval.id, 'expired'));
       }
     }
     return expired;
@@ -156,5 +224,22 @@ export class ApprovalEngine {
 
   async listPending(organizationId: UUID): Promise<Approval[]> {
     return this.store.listPending(organizationId);
+  }
+
+  async get(organizationId: UUID, approvalId: UUID): Promise<Approval | undefined> {
+    return this.store.get(organizationId, approvalId);
+  }
+
+  async claimExecution(organizationId: UUID, approvalId: UUID): Promise<Approval | undefined> {
+    return this.store.claimExecution(organizationId, approvalId);
+  }
+
+  async finishExecution(
+    organizationId: UUID,
+    approvalId: UUID,
+    status: Extract<ApprovalExecutionStatus, 'completed' | 'failed'>,
+    result?: unknown
+  ): Promise<Approval> {
+    return this.store.finishExecution(organizationId, approvalId, status, result);
   }
 }

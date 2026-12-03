@@ -48,8 +48,9 @@ function check(label: string, condition: boolean, detail?: string): void {
 
 async function setupWorkspaceRoot(): Promise<string> {
   const fs = await import('node:fs/promises');
+  const os = await import('node:os');
   const path = await import('node:path');
-  const dir = path.default.join('/tmp', `jarvis-verify-workflow-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const dir = path.default.join(os.default.tmpdir(), `jarvis-verify-workflow-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   await fs.default.mkdir(dir, { recursive: true });
   process.env.JARVIS_WORKSPACE_ROOT = dir;
   return dir;

@@ -25,14 +25,19 @@
 // (lib/economy/fast-path.ts).
 // ============================================================================
 
+import { randomUUID } from 'node:crypto';
 import type {
   AgentDefinition,
   AgentInput,
   AgentResult,
   AgentRuntime,
   AutonomyLevel,
+  ConversationBlock,
   ConversationMessage,
   ExecutionBudget,
+  ExecutionCheckpoint,
+  ExecutionStepCheckpoint,
+  BudgetUsage,
   Plan,
   PlanningInput,
   Task,
@@ -50,6 +55,7 @@ import { verifyToolCallResult } from './verify';
 import { BudgetTracker, DEFAULT_BUDGETS } from '../economy/execution-budget';
 import { LoopDetector } from '../economy/loop-detector';
 import { classifyError } from '../economy/error-classifier';
+import { buildDeterministicSpecialistPlan } from './planning';
 
 export interface LLMAgentRuntimeDeps {
   agent: AgentDefinition;
@@ -57,6 +63,7 @@ export interface LLMAgentRuntimeDeps {
   approvalEngine: ApprovalEngine;
   audit: AuditLogger;
   orgAutonomy: AutonomyLevel;
+  getOrgAutonomy?: () => Promise<AutonomyLevel>;
   modelProvider: ToolCallingModelProvider;
   /** Default budget when a run isn't given one explicitly (see
    * lib/economy/execution-budget.ts). Falls back to DEFAULT_BUDGETS.L2. */
@@ -67,29 +74,29 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface LLMResumeState {
+  messages: ConversationMessage[];
+  usage: BudgetUsage;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  finalText: string;
+  completedToolCalls: ToolCallRecord[];
+}
+
 export class LLMAgentRuntime implements AgentRuntime {
   constructor(private deps: LLMAgentRuntimeDeps) {}
 
   async plan(input: PlanningInput): Promise<Plan> {
-    // Real planning intelligence (the model proposing its own task
-    // breakdown via structuredOutput) is a follow-up — kept deterministic
-    // here, same shape as MockAgentRuntime.plan, so the Commander's
-    // materialization logic doesn't need to know which runtime planned.
-    return {
-      id: `plan-${Date.now()}`,
-      objectiveId: input.objective.id,
-      version: 1,
-      summary: `Plan for: ${input.objective.title}`,
-      agentSlugs: input.availableAgents.map((a) => a.slug),
-      tasks: [{ title: input.objective.title, agentSlug: this.deps.agent.slug }],
-    };
+    // Planning stays deterministic until the model provider supports a
+    // structured plan contract; the Commander validates the result either way.
+    return buildDeterministicSpecialistPlan(input);
   }
 
-  async run(input: AgentInput, budgetOverride?: ExecutionBudget): Promise<AgentResult> {
+  async run(input: AgentInput, budgetOverride?: ExecutionBudget, resume?: LLMResumeState): Promise<AgentResult> {
     const start = Date.now();
-    const { agent, registry, approvalEngine, audit, orgAutonomy, modelProvider } = this.deps;
+    const { agent, registry, approvalEngine, audit, modelProvider } = this.deps;
     const budget = budgetOverride ?? this.deps.budget ?? DEFAULT_BUDGETS.L2;
-    const tracker = new BudgetTracker(budget);
+    const tracker = new BudgetTracker(budget, resume?.usage);
     const loopDetector = new LoopDetector();
 
     const tools = registry.listForAgent(agent.slug);
@@ -99,14 +106,14 @@ export class LLMAgentRuntime implements AgentRuntime {
       inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
     }));
 
-    const messages: ConversationMessage[] = [
+    const messages: ConversationMessage[] = resume?.messages.slice() ?? [
       { role: 'user', content: [{ type: 'text', text: input.instruction }] },
     ];
 
-    const toolCalls: ToolCallRecord[] = [];
-    let finalText = '';
-    let totalInputTokens = 0;
-    let totalOutputTokens = 0;
+    const toolCalls: ToolCallRecord[] = resume?.completedToolCalls.slice() ?? [];
+    let finalText = resume?.finalText ?? '';
+    let totalInputTokens = resume?.totalInputTokens ?? 0;
+    let totalOutputTokens = resume?.totalOutputTokens ?? 0;
     let haltedOnApproval = false;
     let stopReason: 'done' | 'budget_exceeded' | 'loop_detected' = 'done';
     let stopDetail = '';
@@ -170,10 +177,18 @@ export class LLMAgentRuntime implements AgentRuntime {
 
       const resultBlocks: ConversationMessage['content'] = [];
 
-      for (const proposedCall of turn.toolCalls) {
+      for (let callIndex = 0; callIndex < turn.toolCalls.length; callIndex += 1) {
+        const proposedCall = turn.toolCalls[callIndex];
         const tool = registry.get(proposedCall.toolSlug);
 
         if (!tool) {
+          const now = new Date().toISOString();
+          toolCalls.push({
+            id: randomUUID(), organizationId: agent.organizationId, agentId: agent.id,
+            taskId: input.taskId, toolSlug: proposedCall.toolSlug, risk: 'critical',
+            input: proposedCall.input, status: 'failed', isSimulated: false,
+            startedAt: now, completedAt: now, error: `Tool is not registered: ${proposedCall.toolSlug}`,
+          });
           resultBlocks.push({
             type: 'tool_result',
             toolUseId: proposedCall.providerCallId,
@@ -184,6 +199,7 @@ export class LLMAgentRuntime implements AgentRuntime {
             taskId: input.taskId,
             toolSlug: proposedCall.toolSlug,
             status: 'failed',
+            input: proposedCall.input,
           });
           continue;
         }
@@ -191,6 +207,13 @@ export class LLMAgentRuntime implements AgentRuntime {
         try {
           assertAgentCanCallTool(agent.slug, tool);
         } catch (err) {
+          const now = new Date().toISOString();
+          toolCalls.push({
+            id: randomUUID(), organizationId: agent.organizationId, agentId: agent.id,
+            taskId: input.taskId, toolSlug: tool.slug, risk: tool.risk,
+            input: proposedCall.input, status: 'failed', isSimulated: false,
+            startedAt: now, completedAt: now, error: (err as Error).message,
+          });
           resultBlocks.push({
             type: 'tool_result',
             toolUseId: proposedCall.providerCallId,
@@ -201,6 +224,7 @@ export class LLMAgentRuntime implements AgentRuntime {
             taskId: input.taskId,
             toolSlug: tool.slug,
             status: 'failed',
+            input: proposedCall.input,
           });
           continue;
         }
@@ -257,11 +281,11 @@ export class LLMAgentRuntime implements AgentRuntime {
         const needsApproval = approvalEngine.requiresApproval({
           risk: tool.risk,
           agentPolicy: agent.approvalPolicy,
-          orgAutonomy,
+          orgAutonomy: this.deps.getOrgAutonomy ? await this.deps.getOrgAutonomy() : this.deps.orgAutonomy,
         });
 
         const record: ToolCallRecord = {
-          id: `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          id: randomUUID(),
           organizationId: agent.organizationId,
           agentId: agent.id,
           taskId: input.taskId,
@@ -274,6 +298,36 @@ export class LLMAgentRuntime implements AgentRuntime {
         };
 
         if (needsApproval) {
+          const executionCheckpoint: ExecutionCheckpoint = {
+            version: 1,
+            objectiveId: input.objectiveId,
+            taskId: input.taskId,
+            agentId: agent.id,
+            pendingToolCallId: record.id,
+            toolSlug: tool.slug,
+            originalToolInput: proposedCall.input,
+            stepIndex: tracker.getUsage().steps,
+            remainingExecutionSteps: turn.toolCalls.slice(callIndex + 1).map((remaining): ExecutionStepCheckpoint => ({
+              toolSlug: remaining.toolSlug,
+              input: remaining.input,
+              providerCallId: remaining.providerCallId,
+            })),
+            taskState: 'approval_required',
+            runtime: 'llm',
+            executionStatus: 'awaiting_approval',
+            runtimeState: {
+              kind: 'llm',
+              messages,
+              pendingResults: resultBlocks,
+              budget,
+              usage: tracker.getUsage(),
+              totalInputTokens,
+              totalOutputTokens,
+              finalText,
+              completedToolCalls: toolCalls,
+              pendingProviderCallId: proposedCall.providerCallId,
+            },
+          };
           const approval = await approvalEngine.createApproval({
             organizationId: agent.organizationId,
             action: `${agent.name} wants to call ${tool.name}`,
@@ -283,6 +337,7 @@ export class LLMAgentRuntime implements AgentRuntime {
             risk: tool.risk,
             proposedInput: proposedCall.input,
             expectedEffect: tool.description,
+            executionCheckpoint,
           });
           record.approvalId = approval.id;
           record.status = 'approval_required';
@@ -301,7 +356,7 @@ export class LLMAgentRuntime implements AgentRuntime {
           // decides — halting rather than fabricating an outcome for the
           // model to reason from. Commander.resumeTask picks this back up
           // once the approval resolves.
-          continue;
+          break;
         }
 
         // ---- Budget check before spending an actual tool call --------------
@@ -396,6 +451,182 @@ export class LLMAgentRuntime implements AgentRuntime {
       error: result.error,
       toolCalls: result.toolCalls,
     };
+  }
+
+  async resumeApproved(checkpoint: ExecutionCheckpoint): Promise<AgentResult> {
+    if (checkpoint.runtime !== 'llm' || !checkpoint.approvalId) {
+      throw new Error('This checkpoint cannot be resumed by the LLM runtime.');
+    }
+    const state = checkpoint.runtimeState ?? {};
+    if (!Array.isArray(state.messages) || !state.budget || !state.usage) {
+      throw new Error('The LLM approval checkpoint is incomplete.');
+    }
+
+    const messages = state.messages as ConversationMessage[];
+    const budget = state.budget as ExecutionBudget;
+    const tracker = new BudgetTracker(budget, state.usage as BudgetUsage);
+    const resultBlocks = Array.isArray(state.pendingResults)
+      ? [...state.pendingResults] as ConversationBlock[]
+      : [];
+    const completedToolCalls = Array.isArray(state.completedToolCalls)
+      ? [...state.completedToolCalls] as ToolCallRecord[]
+      : [];
+    const resumedToolCalls: ToolCallRecord[] = [];
+    const totalInputTokens = Number(state.totalInputTokens ?? 0);
+    const totalOutputTokens = Number(state.totalOutputTokens ?? 0);
+    const finalText = typeof state.finalText === 'string' ? state.finalText : '';
+    const pendingProviderCallId = String(state.pendingProviderCallId ?? '');
+    if (!pendingProviderCallId) throw new Error('The LLM checkpoint has no provider tool-call id.');
+
+    const pendingTool = this.deps.registry.get(checkpoint.toolSlug);
+    if (!pendingTool) throw new Error(`Approved tool is no longer registered: ${checkpoint.toolSlug}`);
+    assertAgentCanCallTool(this.deps.agent.slug, pendingTool);
+
+    const pendingBudgetCheck = tracker.check();
+    if (!pendingBudgetCheck.withinBudget) {
+      throw new Error(pendingBudgetCheck.reason ?? 'The execution budget no longer permits the approved operation.');
+    }
+    tracker.recordToolCall();
+    const pendingRecord: ToolCallRecord = {
+      id: checkpoint.pendingToolCallId,
+      organizationId: this.deps.agent.organizationId,
+      agentId: this.deps.agent.id,
+      taskId: checkpoint.taskId,
+      toolSlug: checkpoint.toolSlug,
+      risk: pendingTool.risk,
+      approvalId: checkpoint.approvalId,
+      input: checkpoint.originalToolInput,
+      status: 'running',
+      isSimulated: false,
+      startedAt: new Date().toISOString(),
+    };
+    const pendingResult = await this.executeToolWithRetry(pendingTool, checkpoint.originalToolInput, this.deps.agent, tracker, budget);
+    pendingRecord.output = pendingResult.output;
+    pendingRecord.status = pendingResult.success ? 'completed' : 'failed';
+    pendingRecord.completedAt = new Date().toISOString();
+    pendingRecord.error = pendingResult.error;
+    resumedToolCalls.push(pendingRecord);
+    resultBlocks.push({
+      type: 'tool_result',
+      toolUseId: pendingProviderCallId,
+      content: pendingResult.success ? JSON.stringify(pendingResult.output ?? {}) : `Error: ${pendingResult.error}`,
+      isError: !pendingResult.success,
+    });
+    await this.deps.audit.logAgent('tool_call_completed', this.deps.agent.id, {
+      taskId: checkpoint.taskId,
+      toolSlug: pendingTool.slug,
+      risk: pendingTool.risk,
+      approvalId: checkpoint.approvalId,
+      status: pendingRecord.status,
+      input: checkpoint.originalToolInput,
+      output: pendingResult.output,
+    });
+
+    let haltedOnApproval = false;
+    for (let index = 0; index < checkpoint.remainingExecutionSteps.length; index += 1) {
+      const step = checkpoint.remainingExecutionSteps[index];
+      const tool = this.deps.registry.get(step.toolSlug);
+      if (!tool) {
+        resultBlocks.push({ type: 'tool_result', toolUseId: step.providerCallId ?? '', content: `Tool not found: ${step.toolSlug}`, isError: true });
+        continue;
+      }
+      try {
+        assertAgentCanCallTool(this.deps.agent.slug, tool);
+      } catch (err) {
+        resultBlocks.push({ type: 'tool_result', toolUseId: step.providerCallId ?? '', content: (err as Error).message, isError: true });
+        continue;
+      }
+
+      const needsApproval = this.deps.approvalEngine.requiresApproval({
+        risk: tool.risk,
+        agentPolicy: this.deps.agent.approvalPolicy,
+        orgAutonomy: this.deps.getOrgAutonomy ? await this.deps.getOrgAutonomy() : this.deps.orgAutonomy,
+      });
+      if (needsApproval) {
+        const record: ToolCallRecord = {
+          id: randomUUID(), organizationId: this.deps.agent.organizationId,
+          agentId: this.deps.agent.id, taskId: checkpoint.taskId, toolSlug: tool.slug,
+          risk: tool.risk, input: step.input, status: 'approval_required',
+          isSimulated: false, startedAt: new Date().toISOString(),
+        };
+        const nextCheckpoint: ExecutionCheckpoint = {
+          version: 1, objectiveId: checkpoint.objectiveId, taskId: checkpoint.taskId,
+          agentId: this.deps.agent.id, pendingToolCallId: record.id, toolSlug: tool.slug,
+          originalToolInput: step.input, stepIndex: checkpoint.stepIndex + index + 1,
+          remainingExecutionSteps: checkpoint.remainingExecutionSteps.slice(index + 1),
+          taskState: 'approval_required', runtime: 'llm', executionStatus: 'awaiting_approval',
+          runtimeState: {
+            kind: 'llm', messages, pendingResults: resultBlocks, budget,
+            usage: tracker.getUsage(), totalInputTokens, totalOutputTokens, finalText,
+            completedToolCalls: [...completedToolCalls, ...resumedToolCalls],
+            pendingProviderCallId: step.providerCallId,
+          },
+        };
+        const approval = await this.deps.approvalEngine.createApproval({
+          organizationId: this.deps.agent.organizationId,
+          action: `${this.deps.agent.name} wants to call ${tool.name}`,
+          agentId: this.deps.agent.id, taskId: checkpoint.taskId, toolSlug: tool.slug,
+          risk: tool.risk, proposedInput: step.input, expectedEffect: tool.description,
+          executionCheckpoint: nextCheckpoint,
+        });
+        record.approvalId = approval.id;
+        resumedToolCalls.push(record);
+        haltedOnApproval = true;
+        await this.deps.audit.logAgent('approval_requested', this.deps.agent.id, {
+          taskId: checkpoint.taskId, toolSlug: tool.slug, risk: tool.risk,
+          approvalId: approval.id, status: 'pending',
+        });
+        break;
+      }
+
+      const toolBudgetCheck = tracker.check();
+      if (!toolBudgetCheck.withinBudget) {
+        resultBlocks.push({ type: 'tool_result', toolUseId: step.providerCallId ?? '', content: toolBudgetCheck.reason ?? 'Execution budget exceeded.', isError: true });
+        continue;
+      }
+      tracker.recordToolCall();
+      const result = await this.executeToolWithRetry(tool, step.input, this.deps.agent, tracker, budget);
+      const record: ToolCallRecord = {
+        id: randomUUID(), organizationId: this.deps.agent.organizationId,
+        agentId: this.deps.agent.id, taskId: checkpoint.taskId, toolSlug: tool.slug,
+        risk: tool.risk, input: step.input, output: result.output,
+        status: result.success ? 'completed' : 'failed', isSimulated: result.isSimulated,
+        startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), error: result.error,
+      };
+      resumedToolCalls.push(record);
+      resultBlocks.push({
+        type: 'tool_result', toolUseId: step.providerCallId ?? '',
+        content: result.success ? JSON.stringify(result.output ?? {}) : `Error: ${result.error}`,
+        isError: !result.success,
+      });
+      await this.deps.audit.logAgent('tool_call_completed', this.deps.agent.id, {
+        taskId: checkpoint.taskId, toolSlug: tool.slug, risk: tool.risk,
+        status: record.status, input: step.input, output: result.output,
+      });
+    }
+
+    const allCalls = [...completedToolCalls, ...resumedToolCalls];
+    if (haltedOnApproval) {
+      await this.deps.audit.logAgent('agent_run_finished', this.deps.agent.id, {
+        taskId: checkpoint.taskId, status: 'approval_required',
+        metadata: { toolCallCount: allCalls.length, resumed: true },
+      });
+      return {
+        taskId: checkpoint.taskId, status: 'approval_required',
+        output: { text: finalText, toolCalls: allCalls.map((call) => ({ slug: call.toolSlug, status: call.status })) },
+        toolCalls: allCalls, costUsd: tracker.getUsage().costUsd,
+        inputTokens: totalInputTokens, outputTokens: totalOutputTokens, durationMs: 0,
+      };
+    }
+
+    messages.push({ role: 'user', content: resultBlocks });
+    return this.run({
+      taskId: checkpoint.taskId, objectiveId: checkpoint.objectiveId,
+      instruction: `Continue approved operation ${checkpoint.toolSlug}.`, context: {},
+    }, budget, {
+      messages, usage: tracker.getUsage(), totalInputTokens, totalOutputTokens,
+      finalText, completedToolCalls: allCalls,
+    });
   }
 
   async verify(result: TaskResult): Promise<VerificationResult> {

@@ -7,7 +7,7 @@
 // a schema column rename only needs a change here.
 // ============================================================================
 
-import type { Approval, AuditLogEntry, Task } from '../types';
+import type { Approval, AuditLogEntry, ExecutionCheckpoint, Task } from '../types';
 
 // ----------------------------------------------------------------------------
 // tasks
@@ -20,6 +20,8 @@ export interface TaskRow {
   plan_id: string | null;
   parent_task_id: string | null;
   agent_id: string | null;
+  expected_outcome: string | null;
+  requires_tool_execution: boolean;
   title: string;
   description: string | null;
   status: Task['status'];
@@ -41,6 +43,8 @@ export function taskFromRow(row: TaskRow, dependsOn: string[] = []): Task {
     planId: row.plan_id ?? undefined,
     parentTaskId: row.parent_task_id ?? undefined,
     agentId: row.agent_id ?? undefined,
+    expectedOutcome: row.expected_outcome ?? undefined,
+    requiresToolExecution: row.requires_tool_execution,
     title: row.title,
     description: row.description ?? undefined,
     status: row.status,
@@ -64,6 +68,8 @@ export function taskToRow(task: Task): Omit<TaskRow, 'created_at' | 'updated_at'
     plan_id: task.planId ?? null,
     parent_task_id: task.parentTaskId ?? null,
     agent_id: task.agentId ?? null,
+    expected_outcome: task.expectedOutcome ?? null,
+    requires_tool_execution: task.requiresToolExecution ?? false,
     title: task.title,
     description: task.description ?? null,
     status: task.status,
@@ -94,6 +100,9 @@ export interface ApprovalRow {
   expires_at: string | null;
   approved_by: string | null;
   approved_at: string | null;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  execution_checkpoint: ExecutionCheckpoint | null;
   created_at: string;
 }
 
@@ -112,6 +121,9 @@ export function approvalFromRow(row: ApprovalRow): Approval {
     expiresAt: row.expires_at ?? undefined,
     approvedBy: row.approved_by ?? undefined,
     approvedAt: row.approved_at ?? undefined,
+    resolvedBy: row.resolved_by ?? undefined,
+    resolvedAt: row.resolved_at ?? undefined,
+    executionCheckpoint: row.execution_checkpoint ?? undefined,
     createdAt: row.created_at,
   };
 }
@@ -132,6 +144,9 @@ export function approvalToInsertRow(
     expires_at: approval.expiresAt ?? null,
     approved_by: approval.approvedBy ?? null,
     approved_at: approval.approvedAt ?? null,
+    resolved_by: approval.resolvedBy ?? null,
+    resolved_at: approval.resolvedAt ?? null,
+    execution_checkpoint: approval.executionCheckpoint ?? null,
   };
 }
 

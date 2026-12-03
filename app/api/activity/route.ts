@@ -7,12 +7,12 @@
 
 import { NextResponse } from 'next/server';
 import type { RiskLevel } from '../../../lib/types';
-import { getJarvisContext, resolveOrganizationId } from '../../../lib/server/jarvis-context';
+import { getJarvisContext } from '../../../lib/server/jarvis-context';
+import { withRequestContext } from '../../../lib/server/request-context';
 
 const VALID_RISK_LEVELS: RiskLevel[] = ['read', 'low', 'medium', 'high', 'critical'];
 
-export async function GET(request: Request) {
-  const organizationId = resolveOrganizationId(request);
+export const GET = withRequestContext(async (request, { organizationId }) => {
   const context = getJarvisContext(organizationId);
   const url = new URL(request.url);
 
@@ -29,4 +29,4 @@ export async function GET(request: Request) {
   });
 
   return NextResponse.json({ entries });
-}
+});

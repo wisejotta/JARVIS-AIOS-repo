@@ -11,13 +11,14 @@ import type { Escalation, EscalationSeverity, EscalationStatus, UUID } from '../
 export interface EscalationStore {
   insert(input: Omit<Escalation, 'id' | 'createdAt' | 'status'>): Promise<Escalation>;
   updateStatus(
+    organizationId: UUID,
     id: UUID,
     status: EscalationStatus,
     resolvedBy?: UUID,
     resolutionNote?: string
   ): Promise<Escalation>;
   listOpen(organizationId: UUID): Promise<Escalation[]>;
-  get(id: UUID): Promise<Escalation | undefined>;
+  get(organizationId: UUID, id: UUID): Promise<Escalation | undefined>;
 }
 
 export class InMemoryEscalationStore implements EscalationStore {
@@ -36,13 +37,14 @@ export class InMemoryEscalationStore implements EscalationStore {
   }
 
   async updateStatus(
+    organizationId: UUID,
     id: UUID,
     status: EscalationStatus,
     resolvedBy?: UUID,
     resolutionNote?: string
   ): Promise<Escalation> {
     const existing = this.escalations.get(id);
-    if (!existing) throw new Error(`Escalation not found: ${id}`);
+    if (!existing || existing.organizationId !== organizationId) throw new Error(`Escalation not found: ${id}`);
     const updated: Escalation = {
       ...existing,
       status,
@@ -60,8 +62,9 @@ export class InMemoryEscalationStore implements EscalationStore {
       .sort((a, b) => severityWeight(b.severity) - severityWeight(a.severity));
   }
 
-  async get(id: UUID): Promise<Escalation | undefined> {
-    return this.escalations.get(id);
+  async get(organizationId: UUID, id: UUID): Promise<Escalation | undefined> {
+    const escalation = this.escalations.get(id);
+    return escalation?.organizationId === organizationId ? escalation : undefined;
   }
 }
 

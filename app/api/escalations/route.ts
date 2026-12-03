@@ -7,11 +7,13 @@
 // ============================================================================
 
 import { NextResponse } from 'next/server';
-import { getJarvisContext, resolveOrganizationId } from '../../../lib/server/jarvis-context';
+import { getJarvisContext } from '../../../lib/server/jarvis-context';
+import { withRequestContext } from '../../../lib/server/request-context';
 
-export async function GET(request: Request) {
-  const organizationId = resolveOrganizationId(request);
+export const GET = withRequestContext(async (_request, auth) => {
+  const { organizationId } = auth;
+  if (!auth.isSuperAdmin) return NextResponse.json({ error: 'Not authorized — super admin only.' }, { status: 403 });
   const context = getJarvisContext(organizationId);
   const open = await context.escalations.listOpen(organizationId);
   return NextResponse.json({ escalations: open });
-}
+});

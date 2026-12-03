@@ -8,10 +8,10 @@
 // ============================================================================
 
 import { NextResponse } from 'next/server';
-import { getJarvisContext, resolveOrganizationId } from '../../../lib/server/jarvis-context';
+import { getJarvisContext } from '../../../lib/server/jarvis-context';
+import { withRequestContext } from '../../../lib/server/request-context';
 
-export async function GET(request: Request) {
-  const organizationId = resolveOrganizationId(request);
+export const GET = withRequestContext(async (request, { organizationId }) => {
   const url = new URL(request.url);
   const agentSlug = url.searchParams.get('agent');
 
@@ -22,4 +22,4 @@ export async function GET(request: Request) {
   const context = getJarvisContext(organizationId);
   const inbox = await context.collaboration.inbox(agentSlug, organizationId);
   return NextResponse.json({ inbox });
-}
+});

@@ -13,10 +13,11 @@
 // ============================================================================
 
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 async function setupWorkspaceRoot(): Promise<string> {
-  const dir = path.join('/tmp', `jarvis-verify-postcondition-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const dir = path.join(os.tmpdir(), `jarvis-verify-postcondition-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   await fs.mkdir(dir, { recursive: true });
   process.env.JARVIS_WORKSPACE_ROOT = dir;
   return dir;

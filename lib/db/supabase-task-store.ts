@@ -16,12 +16,20 @@ export class SupabaseTaskStore implements TaskStore {
 
   async insertMany(tasks: Task[]): Promise<Task[]> {
     const rows = tasks.map(taskToRow);
-    const { data, error } = await this.client.from('tasks').insert(rows).select();
+    const dependencies = tasks.flatMap((task) =>
+      task.dependsOn.map((dependsOnTaskId) => ({ task_id: task.id, depends_on_task_id: dependsOnTaskId }))
+    );
+    // A single PostgreSQL function call keeps the task batch and its DAG
+    // edges in one transaction. Separate PostgREST inserts can leave orphaned
+    // task rows if the dependency insert fails halfway through.
+    const { data, error } = await this.client.rpc('insert_tasks_with_dependencies', {
+      p_payload: { tasks: rows, dependencies },
+    });
     if (error) throw new Error(`insertMany(tasks) failed: ${error.message}`);
-    return this.attachDependencies(data as TaskRow[]);
+    return this.attachDependencies((data ?? []) as TaskRow[]);
   }
 
-  async updateStatus(taskId: UUID, status: TaskStatus, patch: Partial<Task> = {}): Promise<Task> {
+  async updateStatus(organizationId: UUID, taskId: UUID, status: TaskStatus, patch: Partial<Task> = {}): Promise<Task> {
     const patchRow: Record<string, unknown> = { status };
     if (patch.progress !== undefined) patchRow.progress = patch.progress;
     if (patch.output !== undefined) patchRow.output = patch.output;
@@ -33,6 +41,7 @@ export class SupabaseTaskStore implements TaskStore {
       .from('tasks')
       .update(patchRow)
       .eq('id', taskId)
+      .eq('organization_id', organizationId)
       .select()
       .single();
     if (error) throw new Error(`updateStatus(task ${taskId}) failed: ${error.message}`);
@@ -41,14 +50,31 @@ export class SupabaseTaskStore implements TaskStore {
     return task;
   }
 
-  async listByObjective(objectiveId: UUID): Promise<Task[]> {
+  async listByObjective(organizationId: UUID, objectiveId: UUID): Promise<Task[]> {
     const { data, error } = await this.client
       .from('tasks')
       .select()
+      .eq('organization_id', organizationId)
       .eq('objective_id', objectiveId)
       .order('created_at', { ascending: true });
     if (error) throw new Error(`listByObjective(${objectiveId}) failed: ${error.message}`);
     return this.attachDependencies((data ?? []) as TaskRow[]);
+  }
+
+  async listWaitingByOrganization(organizationId: UUID): Promise<Task[]> {
+    const { data, error } = await this.client.from('tasks').select()
+      .eq('organization_id', organizationId).eq('status', 'waiting')
+      .order('created_at', { ascending: true });
+    if (error) throw new Error(`listWaitingByOrganization(${organizationId}) failed: ${error.message}`);
+    return this.attachDependencies((data ?? []) as TaskRow[]);
+  }
+
+  async get(organizationId: UUID, taskId: UUID): Promise<Task | undefined> {
+    const { data, error } = await this.client.from('tasks').select().eq('organization_id', organizationId).eq('id', taskId).maybeSingle();
+    if (error) throw new Error(`get(task ${taskId}) failed: ${error.message}`);
+    if (!data) return undefined;
+    const [task] = await this.attachDependencies([data as TaskRow]);
+    return task;
   }
 
   /** Fetches task_dependencies for a batch of tasks and merges them in —

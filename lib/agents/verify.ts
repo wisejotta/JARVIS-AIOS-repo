@@ -104,7 +104,26 @@ export async function verifyToolCallResult(result: TaskResult, registry?: InMemo
     }
   }
 
-  const checks = [...baseline, ...postconditions];
+  const outputText = typeof result.output === 'string'
+    ? result.output
+    : isRecord(result.output) && typeof result.output.text === 'string'
+      ? result.output.text
+      : '';
+  const acceptance: VerificationCheck = {
+    name: 'task:declared_outcome_has_evidence',
+    passed: Boolean(result.expectedOutcome?.trim()) && (result.requiresToolExecution
+      ? result.toolCalls.some((call) => call.status === 'completed')
+      : outputText.trim().length > 0),
+    detail: !result.expectedOutcome?.trim()
+      ? 'The task did not declare an expected outcome.'
+      : result.requiresToolExecution && !result.toolCalls.some((call) => call.status === 'completed')
+        ? `Expected outcome was not backed by a completed tool operation: ${result.expectedOutcome}`
+        : !result.requiresToolExecution && !outputText.trim()
+          ? `Expected outcome has no non-empty text evidence: ${result.expectedOutcome}`
+          : undefined,
+  };
+  const checks = [...baseline, ...postconditions, acceptance];
+  if (checks.length === 0) checks.push({ name: 'task:verification_criteria_present', passed: false, detail: 'No verification criteria were supplied.' });
   const passed = checks.every((c) => c.passed);
   return {
     taskId: result.taskId,

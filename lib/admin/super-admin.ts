@@ -10,9 +10,7 @@
 // it — the audit trail is the only check on it.
 //
 // Membership (who counts as a super admin) is intentionally kept outside
-// this class: pass an `isSuperAdmin` predicate in, backed by whatever the
-// real deployment uses (an env var allowlist for a single-operator setup
-// like this one, a dedicated Postgres flag for a multi-admin org, etc.).
+// this class: callers provide a predicate backed by verified profile data.
 // ============================================================================
 
 import type {
@@ -99,6 +97,7 @@ export class InMemoryOrgControlSurface implements OrgControlSurface {
 
 export interface SuperAdminGatewayDeps {
   isSuperAdmin: (userId: UUID) => Promise<boolean>;
+  validateTarget: (organizationId: UUID, targetType: SuperAdminAction['targetType'], targetId?: UUID) => Promise<boolean>;
   approvalEngine: ApprovalEngine;
   escalations: EscalationStore;
   controlSurface: OrgControlSurface;
@@ -116,6 +115,24 @@ export class DefaultSuperAdminGateway implements SuperAdminGateway {
   async act(action: Omit<SuperAdminAction, 'id' | 'createdAt'>): Promise<SuperAdminAction> {
     if (!(await this.isSuperAdmin(action.actorId))) {
       throw new Error(`User ${action.actorId} is not authorized to perform super admin actions.`);
+    }
+
+    const expectedTargets: Record<SuperAdminActionType, SuperAdminAction['targetType'][]> = {
+      force_approve: ['approval'], force_reject: ['approval'], resolve_escalation: ['escalation'],
+      pause_agent: ['agent'], resume_agent: ['agent'], pause_organization: ['organization'],
+      resume_organization: ['organization'], set_autonomy_level: ['organization'],
+      issue_directive: ['task', 'controller'], override_controller_directive: ['task', 'controller'],
+    };
+    if (!expectedTargets[action.type].includes(action.targetType)) throw new Error('Target type does not match the requested action.');
+    if (action.targetType === 'organization' && action.targetId && action.targetId !== action.organizationId) {
+      throw new Error('Organization target does not match the authenticated organization.');
+    }
+    if (!(await this.deps.validateTarget(action.organizationId, action.targetType, action.targetId))) {
+      throw new Error('Target was not found in the authenticated organization.');
+    }
+    if (!action.reason?.trim()) throw new Error('A non-empty reason is required for super admin actions.');
+    if (action.type === 'set_autonomy_level' && !['manual', 'assisted', 'supervised', 'autonomous'].includes(String(action.payload))) {
+      throw new Error('set_autonomy_level requires a valid autonomy level.');
     }
 
     await this.dispatch(action.type, action);
@@ -137,17 +154,18 @@ export class DefaultSuperAdminGateway implements SuperAdminGateway {
     switch (type) {
       case 'force_approve':
         if (!action.targetId) throw new Error('force_approve requires targetId (approval id).');
-        await this.forceResolveApproval(action.targetId, 'approved', action.actorId);
+        await this.forceResolveApproval(action.organizationId, action.targetId, 'approved', action.actorId);
         return;
 
       case 'force_reject':
         if (!action.targetId) throw new Error('force_reject requires targetId (approval id).');
-        await this.forceResolveApproval(action.targetId, 'rejected', action.actorId);
+        await this.forceResolveApproval(action.organizationId, action.targetId, 'rejected', action.actorId);
         return;
 
       case 'resolve_escalation':
         if (!action.targetId) throw new Error('resolve_escalation requires targetId (escalation id).');
         await this.deps.escalations.updateStatus(
+          action.organizationId,
           action.targetId,
           'resolved',
           action.actorId,
@@ -195,6 +213,7 @@ export class DefaultSuperAdminGateway implements SuperAdminGateway {
   }
 
   private async forceResolveApproval(
+    organizationId: UUID,
     approvalId: UUID,
     decision: 'approved' | 'rejected',
     actorId: UUID
@@ -203,6 +222,6 @@ export class DefaultSuperAdminGateway implements SuperAdminGateway {
     // approval. forceResolve bypasses that — including flipping a decision
     // an ordinary approver already made — which is exactly the "authority
     // above the Controller" property this gateway exists for.
-    await this.deps.approvalEngine.forceResolve(approvalId, decision, actorId);
+    await this.deps.approvalEngine.forceResolve(organizationId, approvalId, decision, actorId);
   }
 }

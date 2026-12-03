@@ -38,6 +38,7 @@ export interface BuildAgentRuntimeParams {
   approvalEngine: ApprovalEngine;
   audit: AuditLogger;
   orgAutonomy: AutonomyLevel;
+  getOrgAutonomy?: () => Promise<AutonomyLevel>;
   /** Used only when reasoning mode is 'mock'. */
   mockToolPlan?: { slug: string; input: unknown }[];
   /** Used only when reasoning mode is 'llm' as the runtime's own default —
@@ -66,6 +67,7 @@ export function buildAgentRuntime(params: BuildAgentRuntimeParams): AgentRuntime
       approvalEngine: params.approvalEngine,
       audit: params.audit,
       orgAutonomy: params.orgAutonomy,
+      getOrgAutonomy: params.getOrgAutonomy,
       modelProvider: sharedModelProvider,
       budget: params.budget,
     });
@@ -77,6 +79,7 @@ export function buildAgentRuntime(params: BuildAgentRuntimeParams): AgentRuntime
     approvalEngine: params.approvalEngine,
     audit: params.audit,
     orgAutonomy: params.orgAutonomy,
+    getOrgAutonomy: params.getOrgAutonomy,
     toolPlan: params.mockToolPlan ?? [],
   });
 }
